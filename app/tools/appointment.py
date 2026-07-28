@@ -52,9 +52,13 @@ def spread_over_days(rows, per_day: int = PER_DAY, total: int = MAX_SLOTS) -> li
 
 
 def make_appointment_tools(
-    db: Session, settings: Settings, *, patient_id: int, department_id: int, today: date
+    db: Session, settings: Settings, *, patient_id: int, department_id: int, today: date, found: dict[int, dict]
 ) -> list[BaseTool]:
-    """The appointment agent's tools for one run. `today` is the hospital's date, the same one the LLM is told."""
+    """The appointment agent's tools for one run. `today` is the hospital's date, the same one the LLM is told.
+
+    Every slot search_slots returns is also added to `found`, by slot_id, so the agent can check that the
+    LLM only offers times the tool really found.
+    """
 
     @tool
     def search_slots(
@@ -81,7 +85,7 @@ def make_appointment_tools(
             latest=time.max if latest is None else latest,
             limit=FETCH_LIMIT,
         )
-        return [
+        slots = [
             {
                 "slot_id": row["id"],
                 "date": row["starts_at"].date().isoformat(),
@@ -91,5 +95,7 @@ def make_appointment_tools(
             }
             for row in spread_over_days(rows)
         ]
+        found.update((slot["slot_id"], slot) for slot in slots)
+        return slots
 
     return [search_slots]

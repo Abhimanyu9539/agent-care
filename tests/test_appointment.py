@@ -1,20 +1,29 @@
-"""Searching for free appointment slots (app/services/appointment.py).
+"""Finding free appointment times: the SQL search (app/services/appointment.py), the search_slots tool
+(app/tools/appointment.py) and the appointment agent that offers times (app/agents/appointment/).
 
 Needs the database running with the tables created (see README). Each test adds its own departments,
 doctors, slots and patients in one session that is rolled back afterwards, so nothing it adds is saved,
-and the results never depend on the day the seed data was loaded.
+and the results never depend on the day the seed data was loaded. The real LLM is never called.
 """
 
 from collections.abc import Iterator
 from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi import FastAPI
+from langgraph.runtime import Runtime
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.agents.appointment import agent as appointment_agent
+from app.agents.appointment.agent import check_offer, offer_slots
+from app.agents.appointment.prompt import build_prompt
+from app.agents.appointment.schema import SlotOffer
+from app.graph.state import WorkflowContext
 from app.services.appointment import search_free_slots
 from app.tools.appointment import check_dates, make_appointment_tools, spread_over_days
+from tests.fakes import ScriptedModel, calls
 
 TZ = "Asia/Kolkata"
 # A week ahead, so every test slot is in the future whatever the time of day.
@@ -211,8 +220,9 @@ def test_search_slots_tool_searches_the_runs_department(app: FastAPI, db: Sessio
     nine = _slot(db, doctor, DAY, "09:00")
     three = _slot(db, doctor, DAY, "15:00")
     _slot(db, _doctor(db, other_department, "Dr. Elsewhere"), DAY, "10:00")
+    found = {}
     [search_slots] = make_appointment_tools(
-        db, app.state.settings, patient_id=_patient(db), department_id=department, today=date.today()
+        db, app.state.settings, patient_id=_patient(db), department_id=department, today=date.today(), found=found
     )
     day, weekday = DAY.isoformat(), DAY.strftime("%A")
 
@@ -224,12 +234,136 @@ def test_search_slots_tool_searches_the_runs_department(app: FastAPI, db: Sessio
     ]
     after_three = search_slots.invoke({"date_from": day, "date_to": day, "earliest": "15:00"})
     assert [slot["slot_id"] for slot in after_three] == [three]
+    # Everything it found is noted, so the agent can check what the LLM offers.
+    assert set(found) == {nine, three}
 
 
 def test_search_slots_tool_tells_the_llm_what_to_fix(app: FastAPI, db: Session) -> None:
     [search_slots] = make_appointment_tools(
-        db, app.state.settings, patient_id=_patient(db), department_id=_department(db, "test-a"), today=TODAY
+        db, app.state.settings, patient_id=_patient(db), department_id=_department(db, "test-a"), today=TODAY, found={}
     )
 
     # A message back to the LLM instead of an error, so it can try again with better dates.
     assert "2026-11-20" in search_slots.invoke({"date_from": "2026-11-19", "date_to": "2026-11-20"})
+
+
+def test_the_prompt_gives_the_llm_a_calendar() -> None:
+    prompt = build_prompt(TODAY, horizon_days=30)
+
+    assert "Friday 2026-11-20 (today)" in prompt
+    assert "Saturday 2026-11-21 (tomorrow)" in prompt
+    assert "Sunday 2026-12-20" in prompt  # the last bookable day
+    assert "2026-12-21" not in prompt
+
+
+SATURDAY, MONDAY, TUESDAY = date(2026, 11, 21), date(2026, 11, 23), date(2026, 11, 24)
+
+
+def _found(*slots: tuple[int, date]) -> dict[int, dict]:
+    """What search_slots found, by slot_id, from (slot_id, day) pairs."""
+    return {
+        slot_id: {"slot_id": slot_id, "date": day.isoformat(), "day": day.strftime("%A"), "time": "09:00", "doctor": "Dr. A"}
+        for slot_id, day in slots
+    }
+
+
+FOUND = _found((1, MONDAY), (2, MONDAY), (3, TUESDAY), (4, TUESDAY))
+
+
+def _offer(slot_ids: list[int], asked_from: date | None = None, asked_to: date | None = None) -> SlotOffer:
+    return SlotOffer(slot_ids=slot_ids, asked_from=asked_from, asked_to=asked_to, reason="Test.")
+
+
+def test_only_times_the_tool_found_are_offered() -> None:
+    assert check_offer(_offer([1, 99, 1, 3]), FOUND)["slot_ids"] == [1, 3]  # 99 was never found; 1 only once
+    assert check_offer(_offer([1, 2, 3, 4]), FOUND)["slot_ids"] == [1, 2, 3]  # 3 at most
+
+
+def test_no_slots_when_nothing_offered_was_found() -> None:
+    assert check_offer(_offer([99]), FOUND) == {"result": "NO_SLOTS", "reason": "Test."}
+    assert check_offer(_offer([]), FOUND) == {"result": "NO_SLOTS", "reason": "Test."}
+
+
+def test_an_offer_carries_the_days_asked_for() -> None:
+    assert check_offer(_offer([1, 3], MONDAY, TUESDAY), FOUND) == {
+        "result": "OFFERED",
+        "slot_ids": [1, 3],
+        "asked_from": "2026-11-23",
+        "asked_to": "2026-11-24",
+        "exact_match": True,
+        "reason": "Test.",
+    }
+
+
+@pytest.mark.parametrize(
+    ("asked_from", "asked_to", "exact"),
+    [
+        (SATURDAY, SATURDAY, False),  # asked for Saturday, offered Monday and Tuesday
+        (MONDAY, TUESDAY, True),
+        (MONDAY, None, False),  # one day asked for: Monday only, so Tuesday doesn't match
+        (None, None, True),  # no day asked for: any day matches
+    ],
+)
+def test_code_decides_whether_the_times_match_the_days_asked_for(
+    asked_from: date | None, asked_to: date | None, exact: bool
+) -> None:
+    assert check_offer(_offer([1, 3], asked_from, asked_to), FOUND)["exact_match"] is exact  # Monday and Tuesday
+
+
+def _state(db: Session, department_id: int) -> dict:
+    """A request that the safety and routing steps have passed, routed to this department."""
+    return {
+        "run_id": 1,
+        "request_text": "I want to schedule a visit for tomorrow",
+        "patient_id": _patient(db),
+        "patient_name": "Test Patient",
+        "routing": {"result": "ROUTED", "department_id": department_id},
+    }
+
+
+def test_offers_the_nearest_times_when_the_day_asked_for_is_full(
+    app: FastAPI, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    today = datetime.now(ZoneInfo(TZ)).date()
+    tomorrow, after_tomorrow, week_ahead = (today + timedelta(days=n) for n in (1, 2, 7))
+    department = _department(db, "test-a")
+    nine = _slot(db, _doctor(db, department, "Dr. Test"), week_ahead, "09:00")  # nothing free tomorrow
+    # What an LLM should do: search tomorrow, find nothing, search the next days, then offer what it found.
+    # It also offers an id it made up, which code must drop.
+    model = ScriptedModel(
+        calls(("search_slots", {"date_from": tomorrow.isoformat(), "date_to": tomorrow.isoformat()})),
+        calls(("search_slots", {"date_from": after_tomorrow.isoformat(), "date_to": week_ahead.isoformat()})),
+        calls(("SlotOffer", {
+            "slot_ids": [nine, 999999],
+            "asked_from": tomorrow.isoformat(),
+            "asked_to": tomorrow.isoformat(),
+            "reason": "Nothing is free tomorrow.",
+        })),
+    )
+    monkeypatch.setattr(appointment_agent, "make_model", lambda settings: model)
+
+    update = offer_slots(_state(db, department), Runtime(context=WorkflowContext(settings=app.state.settings, db=db)))
+
+    assert update["appointment"] == {
+        "result": "OFFERED",
+        "slot_ids": [nine],
+        "asked_from": tomorrow.isoformat(),
+        "asked_to": tomorrow.isoformat(),
+        "exact_match": False,
+        "reason": "Nothing is free tomorrow.",
+    }
+    assert [(c["tool"], c["result_ref"]) for c in update["tool_calls"]] == [
+        ("search_slots", "0 found"), ("search_slots", "1 found")
+    ]
+    # The LLM was told what today is, in the hospital's time zone.
+    assert f"{today:%A} {today.isoformat()} (today)" in model.sent[0][0].content
+
+
+def test_fails_when_the_llm_cannot_run(app: FastAPI, db: Session) -> None:
+    # The test settings have no API key, as if it had been removed.
+    department = _department(db, "test-a")
+
+    update = offer_slots(_state(db, department), Runtime(context=WorkflowContext(settings=app.state.settings, db=db)))
+
+    assert update["appointment"]["result"] == "FAILED"
+    assert update["llm_meta"]["error"] == "LLMNotConfigured"
