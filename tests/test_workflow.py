@@ -8,6 +8,8 @@ The test client waits for background tasks, so each workflow has finished when `
 """
 
 import uuid
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi import FastAPI
@@ -17,6 +19,7 @@ from langgraph.runtime import Runtime
 from pydantic import ValidationError
 from sqlalchemy import text
 
+from app.agents.coordinator.agent import check_plan
 from app.agents.coordinator.schema import CoordinatorPlan
 from app.agents.routing.schema import RoutingVerdict
 from app.agents.safety.agent import safety_intake
@@ -211,10 +214,23 @@ def test_the_coordinator_hands_the_request_to_routing_and_finishes(app: FastAPI,
     assert first_turn[2]["coordinator"] == {
         "result": "PLANNED", "intent": "RESCHEDULE", "plan": ["routing"], "reason": "Move a visit."
     }
-    assert first_turn[2]["next_agent"] == "routing" and first_turn[3]["prompt_version"] == "coordinator-v1"
+    assert first_turn[2]["next_agent"] == "routing" and first_turn[3]["prompt_version"] == "coordinator-v2"
     # The last turn just follows the plan: no LLM call.
     assert (last_turn[2], last_turn[3]) == ({"next_agent": "finish", "plan": []}, None)
     assert _rows(app, "SELECT intent FROM workflow_runs WHERE id = :id", run["id"]) == [("RESCHEDULE",)]
+
+
+@pytest.mark.parametrize(
+    ("intent", "plan", "checked"),
+    [
+        ("BOOK", ["routing", "appointment"], ["routing", "appointment"]),
+        ("BOOK", ["appointment"], ["routing", "appointment"]),  # routing always comes first
+        ("BOOK", ["appointment", "routing", "appointment"], ["routing", "appointment"]),  # each agent once
+        ("STATUS", ["routing", "appointment"], ["routing"]),  # only a booking needs free times
+    ],
+)
+def test_code_checks_the_coordinators_plan(intent: str, plan: list[str], checked: list[str]) -> None:
+    assert check_plan(intent, plan) == checked
 
 
 def test_the_coordinator_can_only_plan_agents_that_exist() -> None:
@@ -305,6 +321,126 @@ def test_when_the_routing_llm_fails_the_request_goes_to_staff(app: FastAPI, fake
         app, "SELECT outcome, llm_meta FROM workflow_steps WHERE run_id = :id AND node = 'route_request'", run["id"]
     )
     assert (outcome, llm_meta["error"]) == ("FAILED", "TimeoutError")
+
+
+# Appointment
+
+
+@pytest.fixture
+def bookable_department(app: FastAPI) -> tuple[str, list[int]]:
+    """A department of its own, with one doctor and three free times a week ahead: its code and the slot ids.
+
+    So these tests never depend on when the seed data was loaded. It is saved for real, because the
+    workflow commits; conftest deletes it afterwards.
+    """
+    code = f"test-{uuid.uuid4().hex[:8]}"
+    week_ahead = datetime.now(ZoneInfo(app.state.settings.hospital_tz)).date() + timedelta(days=7)
+    with app.state.engine.begin() as connection:
+        department_id = connection.execute(
+            text("INSERT INTO departments (code, name, description) VALUES (:code, 'Test Clinic', 'Test') RETURNING id"),
+            {"code": code},
+        ).scalar_one()
+        doctor_id = connection.execute(
+            text("INSERT INTO doctors (department_id, full_name) VALUES (:id, 'Dr. Test') RETURNING id"),
+            {"id": department_id},
+        ).scalar_one()
+        slot_ids = [
+            connection.execute(
+                text(
+                    "INSERT INTO appointment_slots (doctor_id, start_time, end_time) "
+                    "VALUES (:doctor_id, (CAST(:day AS date) + CAST(:at AS time)) AT TIME ZONE :tz, "
+                    "        (CAST(:day AS date) + CAST(:at AS time) + interval '30 minutes') AT TIME ZONE :tz) "
+                    "RETURNING id"
+                ),
+                {"doctor_id": doctor_id, "day": week_ahead, "at": at, "tz": app.state.settings.hospital_tz},
+            ).scalar_one()
+            for at in ("09:00", "10:00", "11:00")
+        ]
+    return code, slot_ids
+
+
+def _book_in(fake_llm, department_code: str) -> None:
+    """Make the fake LLMs plan a booking and route it to this department."""
+    fake_llm.plan = CoordinatorPlan(intent="BOOK", plan=["routing", "appointment"], reason="Book a visit.")
+    fake_llm.route = RoutingVerdict(department=department_code, visit_type="NEW", confidence=0.9, reason="Test.")
+
+
+def _held(app: FastAPI, run_id: int) -> list[int]:
+    """The slots held for this request."""
+    rows = _rows(app, "SELECT id FROM appointment_slots WHERE status = 'HELD' AND held_by_run_id = :id ORDER BY id", run_id)
+    return [slot_id for (slot_id,) in rows]
+
+
+def test_a_booking_request_holds_three_times_for_the_patient(app: FastAPI, fake_llm, bookable_department) -> None:
+    code, slot_ids = bookable_department
+    _book_in(fake_llm, code)
+
+    run = _submit(_sign_up(app), "I want a visit next week")
+
+    assert run["status"] == "WAITING_PATIENT_INPUT"
+    assert _held(app, run["id"]) == slot_ids
+    [(current_step, snapshot)] = _rows(app, "SELECT current_step, snapshot FROM workflow_runs WHERE id = :id", run["id"])
+    assert current_step == "choose_slot"
+    assert snapshot == {
+        "safety": "ADMIN",
+        "department": "Test Clinic",
+        "visit_type": "NEW",
+        "changed_to_new": False,
+        "offered_slot_ids": slot_ids,
+        "asked_from": None,
+        "asked_to": None,
+        "exact_match": True,
+    }
+    steps = _rows(app, "SELECT agent, node, outcome, tool_calls FROM workflow_steps WHERE run_id = :id ORDER BY seq", run["id"])
+    assert [step[1] for step in steps] == [
+        "safety_intake", "coordinator", "route_request", "coordinator", "offer_slots", "coordinator"
+    ]
+    agent, _, outcome, tool_calls = steps[4]
+    assert (agent, outcome, [call["tool"] for call in tool_calls]) == ("appointment", "OK", ["search_slots"])
+
+
+def test_no_free_times_finishes_the_request_without_holding_any(app: FastAPI, fake_llm, bookable_department) -> None:
+    code, _ = bookable_department
+    _book_in(fake_llm, code)
+    fake_llm.offer = []  # the LLM found nothing to offer
+
+    run = _submit(_sign_up(app), "I want a visit next week")
+
+    assert run["status"] == "COMPLETED"
+    [(current_step, no_slots)] = _rows(
+        app, "SELECT current_step, snapshot->'no_slots' FROM workflow_runs WHERE id = :id", run["id"]
+    )
+    assert (current_step, no_slots) == ("no_slots", True)
+    assert _held(app, run["id"]) == []
+
+
+def test_when_the_appointment_llm_fails_the_request_goes_to_staff(app: FastAPI, fake_llm, bookable_department) -> None:
+    code, _ = bookable_department
+    _book_in(fake_llm, code)
+    fake_llm.offer = TimeoutError()
+
+    run = _submit(_sign_up(app), "I want a visit next week")
+
+    assert run["status"] == "ESCALATED"
+    cases = _rows(app, "SELECT type, priority FROM escalations WHERE workflow_run_id = :id", run["id"])
+    assert cases == [("SYSTEM_FAILURE", "NORMAL")]
+    assert _held(app, run["id"]) == []
+    [(outcome,)] = _rows(app, "SELECT outcome FROM workflow_steps WHERE run_id = :id AND node = 'offer_slots'", run["id"])
+    assert outcome == "FAILED"
+
+
+def test_no_times_are_looked_for_when_routing_is_unsure(app: FastAPI, fake_llm, bookable_department) -> None:
+    code, _ = bookable_department
+    _book_in(fake_llm, code)
+    fake_llm.route = RoutingVerdict(department=code, visit_type="NEW", confidence=0.3, reason="Unsure.")
+
+    run = _submit(_sign_up(app), "Please help me with my dad")
+
+    assert run["status"] == "ESCALATED"
+    cases = _rows(app, "SELECT type FROM escalations WHERE workflow_run_id = :id", run["id"])
+    assert cases == [("LOW_CONFIDENCE",)]
+    nodes = _rows(app, "SELECT node FROM workflow_steps WHERE run_id = :id ORDER BY seq", run["id"])
+    assert [node for (node,) in nodes] == ["safety_intake", "coordinator", "route_request", "coordinator"]
 
 
 # Failures and retry

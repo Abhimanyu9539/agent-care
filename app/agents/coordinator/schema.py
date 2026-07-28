@@ -10,5 +10,5 @@ class CoordinatorPlan(BaseModel):
 
     intent: Literal["BOOK", "RESCHEDULE", "CANCEL", "DOCUMENTS_ONLY", "STATUS"]
     # Only agents that exist can be named. More join this list as they are built.
-    plan: list[Literal["routing"]] = Field(min_length=1, description="The agents to run, in order.")
+    plan: list[Literal["routing", "appointment"]] = Field(min_length=1, description="The agents to run, in order.")
     reason: str = Field(description="One short sentence saying why, without any personal details.")

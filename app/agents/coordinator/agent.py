@@ -3,7 +3,8 @@
 On its first turn it asks the LLM for the patient's intent and a plan (which agents, in order).
 Every agent reports back here; on later turns plain code hands the request to the next agent in the
 plan, and finishes when none are left. The LLM is asked once, and each agent runs at most once,
-so the request can't loop.
+so the request can't loop. Code checks the LLM's plan (check_plan), and stops early when routing
+hands the request to a person.
 """
 
 import logging
@@ -23,6 +24,9 @@ log = logging.getLogger(__name__)
 def coordinate(state: RequestState, runtime: Runtime[WorkflowContext]) -> dict:
     """First turn: plan with the LLM. Later turns: follow the plan, then finish."""
     if "coordinator" in state:
+        routing = state.get("routing")
+        if routing and routing["result"] != "ROUTED":
+            return next_agent([])  # a person routes it by hand, so the other agents have nothing to go on
         return next_agent(state["plan"])
 
     settings = runtime.context.settings
@@ -34,9 +38,17 @@ def coordinate(state: RequestState, runtime: Runtime[WorkflowContext]) -> dict:
         coordinator = {"result": "FAILED", "reason": "The coordinator could not run, so a person needs to handle this request."}
         return {"coordinator": coordinator, "next_agent": "finish", "plan": [], "llm_meta": llm_meta | {"error": type(error).__name__}}
 
-    plan = list(dict.fromkeys(answer.plan))  # each agent once, in the order given
+    plan = check_plan(answer.intent, answer.plan)
     coordinator = {"result": "PLANNED", "intent": answer.intent, "plan": plan, "reason": answer.reason}
     return {"coordinator": coordinator, **next_agent(plan), "llm_meta": llm_meta | tokens}
+
+
+def check_plan(intent: str, plan: list[str]) -> list[str]:
+    """Never trust the LLM blindly: routing always comes first, each agent runs once, and appointment only books."""
+    later = [agent for agent in dict.fromkeys(plan) if agent != "routing"]
+    if intent != "BOOK":
+        later = [agent for agent in later if agent != "appointment"]  # only a booking needs free times, for now
+    return ["routing", *later]
 
 
 def next_agent(plan: list[str]) -> dict:
