@@ -5,11 +5,8 @@ the department must exist and the confidence be high enough, or a person routes 
 A follow-up for a department the patient has never visited becomes a new visit.
 """
 
-import json
 import logging
-import time
 
-from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from langgraph.runtime import Runtime
 
@@ -19,12 +16,11 @@ from app.config import Settings
 from app.graph.state import RequestState, WorkflowContext
 from app.llm.client import make_model
 from app.llm.mask import mask
+from app.llm.tools import call_with_tools
 from app.services import appointment, department
 from app.tools.routing import make_routing_tools
 
 log = logging.getLogger(__name__)
-
-MAX_ROUNDS = 5  # LLM replies per request: enough for both tools and the answer, with room to spare
 
 
 def route_request(state: RequestState, runtime: Runtime[WorkflowContext]) -> dict:
@@ -70,37 +66,4 @@ def ask_llm(masked_text: str, tools: list[BaseTool], settings: Settings) -> tupl
     """The LLM's verdict on an already masked request, the tools it called, and the tokens it used."""
     # tool_choice="any": every reply must call a tool, and RoutingVerdict counts as one.
     model = make_model(settings).bind_tools([*tools, RoutingVerdict], tool_choice="any")
-    return call_with_tools(model, masked_text, tools)
-
-
-def call_with_tools(model, masked_text: str, tools: list[BaseTool]) -> tuple[RoutingVerdict, list[dict], dict]:
-    """The tool loop: the LLM asks for a tool, we run it and hand back the result, until it calls RoutingVerdict."""
-    by_name = {t.name: t for t in tools}
-    messages = [SystemMessage(SYSTEM_PROMPT), HumanMessage(masked_text)]
-    tool_calls = []
-    tokens = {"tokens_in": 0, "tokens_out": 0}
-
-    for _ in range(MAX_ROUNDS):
-        reply = model.invoke(messages)
-        usage = reply.usage_metadata or {}
-        tokens["tokens_in"] += usage.get("input_tokens", 0)
-        tokens["tokens_out"] += usage.get("output_tokens", 0)
-        if not reply.tool_calls:
-            raise ValueError("The LLM replied without calling a tool.")
-        messages.append(reply)
-
-        for call in reply.tool_calls:
-            if call["name"] == "RoutingVerdict":
-                return RoutingVerdict(**call["args"]), tool_calls, tokens
-            started = time.perf_counter()
-            result = by_name[call["name"]].invoke(call["args"])
-            tool_calls.append({
-                "tool": call["name"],
-                "args": call["args"],
-                "ok": True,
-                "ms": round((time.perf_counter() - started) * 1000),
-                "result_ref": f"{len(result)} found",
-            })
-            messages.append(ToolMessage(json.dumps(result), tool_call_id=call["id"]))
-
-    raise ValueError(f"The LLM gave no RoutingVerdict in {MAX_ROUNDS} replies.")
+    return call_with_tools(model, SYSTEM_PROMPT, masked_text, tools, RoutingVerdict)
