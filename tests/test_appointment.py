@@ -6,6 +6,7 @@ doctors, slots and patients in one session that is rolled back afterwards, so no
 and the results never depend on the day the seed data was loaded. The real LLM is never called.
 """
 
+import uuid
 from collections.abc import Iterator
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -13,7 +14,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from fastapi import FastAPI
 from langgraph.runtime import Runtime
-from sqlalchemy import text
+from sqlalchemy import RowMapping, text
 from sqlalchemy.orm import Session
 
 from app.agents.appointment import agent as appointment_agent
@@ -21,7 +22,8 @@ from app.agents.appointment.agent import check_offer, offer_slots
 from app.agents.appointment.prompt import build_prompt
 from app.agents.appointment.schema import SlotOffer
 from app.graph.state import WorkflowContext
-from app.services.appointment import search_free_slots
+from app.services import workflow
+from app.services.appointment import hold_slots, search_free_slots
 from app.tools.appointment import check_dates, make_appointment_tools, spread_over_days
 from tests.fakes import ScriptedModel, calls
 
@@ -79,6 +81,36 @@ def _patient(db: Session) -> int:
     ).scalar_one()
 
 
+def _run(db: Session) -> RowMapping:
+    """A request from a new patient user, as workflow.get_run returns it."""
+    user_id = db.execute(
+        text(
+            "INSERT INTO users (email, full_name, password_hash, role) "
+            "VALUES (:email, 'Test Patient', 'not-a-hash', 'PATIENT') RETURNING id"
+        ),
+        {"email": f"test-{uuid.uuid4().hex[:12]}@example.com"},
+    ).scalar_one()
+    run_id = db.execute(
+        text(
+            "INSERT INTO workflow_runs (patient_id, created_by, request_text) "
+            "VALUES (:patient_id, :user_id, 'A visit, please') RETURNING id"
+        ),
+        {"patient_id": _patient(db), "user_id": user_id},
+    ).scalar_one()
+    return workflow.get_run(db, run_id)
+
+
+def _hold(db: Session, slot_id: int, run_id: int, minutes_left: int) -> None:
+    """Mark a slot HELD by a run, with this many minutes of the hold left (below 0: run out)."""
+    db.execute(
+        text(
+            "UPDATE appointment_slots SET status = 'HELD', held_by_run_id = :run_id, "
+            "  held_until = now() + :minutes * interval '1 minute' WHERE id = :id"
+        ),
+        {"id": slot_id, "run_id": run_id, "minutes": minutes_left},
+    )
+
+
 def _appointment(db: Session, patient_id: int, doctor_id: int, slot_id: int, status: str) -> None:
     db.execute(
         text(
@@ -123,6 +155,7 @@ def test_skips_slots_that_cannot_be_booked(db: Session) -> None:
     free = _slot(db, doctor, DAY, "11:00")
     _slot(db, doctor, DAY, "09:00", status="BOOKED")
     _slot(db, doctor, DAY, "10:00", status="BLOCKED")
+    _hold(db, _slot(db, doctor, DAY, "13:00"), _run(db)["id"], minutes_left=10)  # offered to someone else
     _slot(db, _doctor(db, department, "Dr. Gone", active=False), DAY, "12:00")
     # Started an hour ago.
     db.execute(
@@ -134,6 +167,59 @@ def test_skips_slots_that_cannot_be_booked(db: Session) -> None:
     )
 
     assert _ids(db, department, _patient(db), date_from=date.today() - timedelta(days=1)) == [free]
+
+
+def test_a_hold_that_has_run_out_is_free_again(db: Session) -> None:
+    department = _department(db, "test-a")
+    slot = _slot(db, _doctor(db, department, "Dr. Test"), DAY, "09:00")
+    _hold(db, slot, _run(db)["id"], minutes_left=-1)
+
+    assert _ids(db, department, _patient(db)) == [slot]
+
+
+def test_holds_the_offered_slots_for_the_run(db: Session) -> None:
+    department = _department(db, "test-a")
+    doctor = _doctor(db, department, "Dr. Test")
+    nine, ten, eleven = (_slot(db, doctor, DAY, at) for at in ("09:00", "10:00", "11:00"))
+    run = _run(db)
+
+    assert hold_slots(db, run, [eleven, nine, ten], minutes=15) == [eleven, nine, ten]  # in the order offered
+
+    # now() is the same all through one transaction, so the hold ends exactly 15 minutes from it.
+    rows = db.execute(
+        text(
+            "SELECT status, held_by_run_id, held_until = now() + interval '15 minutes' AS for_15_minutes "
+            "FROM appointment_slots WHERE id = ANY(:ids)"
+        ),
+        {"ids": [nine, ten, eleven]},
+    ).all()
+    assert [tuple(row) for row in rows] == [("HELD", run["id"], True)] * 3
+    assert _ids(db, department, _patient(db)) == []  # nobody else is offered them now
+    events = db.execute(
+        text("SELECT entity_id FROM audit_events WHERE action = 'slot.hold' AND workflow_run_id = :run_id"),
+        {"run_id": run["id"]},
+    ).scalars().all()
+    assert sorted(events) == sorted([nine, ten, eleven])
+
+
+def test_only_free_slots_are_held(db: Session) -> None:
+    department = _department(db, "test-a")
+    doctor = _doctor(db, department, "Dr. Test")
+    run, other_run = _run(db), _run(db)
+    free = _slot(db, doctor, DAY, "09:00")
+    booked = _slot(db, doctor, DAY, "10:00", status="BOOKED")
+    taken = _slot(db, doctor, DAY, "11:00")  # offered to another request since the search
+    _hold(db, taken, other_run["id"], minutes_left=10)
+    run_out = _slot(db, doctor, DAY, "12:00")
+    _hold(db, run_out, other_run["id"], minutes_left=-1)
+
+    assert hold_slots(db, run, [free, booked, taken, run_out], minutes=15) == [free, run_out]
+
+    rows = db.execute(
+        text("SELECT id, status, held_by_run_id FROM appointment_slots WHERE id = ANY(:ids)"),
+        {"ids": [booked, taken]},
+    ).all()
+    assert sorted(tuple(row) for row in rows) == sorted([(booked, "BOOKED", None), (taken, "HELD", other_run["id"])])
 
 
 def test_keeps_to_the_dates_and_the_times(db: Session) -> None:
