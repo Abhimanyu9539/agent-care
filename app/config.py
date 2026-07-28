@@ -42,6 +42,8 @@ class Settings(BaseSettings):
     routing_confidence_threshold: float = Field(default=0.6, ge=0, le=1)
     # How many days ahead a patient can book.
     booking_horizon_days: int = Field(default=30, gt=0)
+    # How long the times offered to a patient are kept for them while they choose.
+    slot_hold_minutes: int = Field(default=15, gt=0)
     job_interval_seconds: int = Field(default=60, ge=0)
 
     langsmith_tracing: bool = False
