@@ -12,12 +12,17 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.config import Settings
 from app.graph.builder import GRAPH
 from app.graph.state import WorkflowContext
-from app.services import audit, escalation, workflow
+from app.services import appointment, audit, escalation, workflow
 
 log = logging.getLogger(__name__)
 
 # Which agent each graph node belongs to, for the timeline.
-AGENTS = {"safety_intake": "safety", "coordinator": "coordinator", "route_request": "routing"}
+AGENTS = {
+    "safety_intake": "safety",
+    "coordinator": "coordinator",
+    "route_request": "routing",
+    "offer_slots": "appointment",
+}
 
 
 def run_request(session_factory: sessionmaker[Session], settings: Settings, run_id: int) -> None:
@@ -74,10 +79,10 @@ def _run(db: Session, settings: Settings, run_id: int, steps_done: list[str]) ->
         state |= output
         started = time.perf_counter()
 
-    _save_outcome(db, run, state)
+    _save_outcome(db, run, state, settings)
 
 
-def _save_outcome(db: Session, run: RowMapping, state: dict) -> None:
+def _save_outcome(db: Session, run: RowMapping, state: dict, settings: Settings) -> None:
     """Emergency or not checked: hand to staff. Clinical question: decline. Ordinary request: save the plan's results."""
     safety = state["safety"]
     category = safety["category"]
@@ -106,28 +111,58 @@ def _save_outcome(db: Session, run: RowMapping, state: dict) -> None:
         _escalate(db, run, "SYSTEM_FAILURE", "NORMAL", reason, agent="coordinator", snapshot={"safety": "ADMIN"})
     else:
         workflow.set_intent(db, run["id"], state["coordinator"]["intent"])
-        _save_routing(db, run, state["routing"])
+        _save_routing(db, run, state, settings)
     db.commit()
 
 
-def _save_routing(db: Session, run: RowMapping, routing: dict) -> None:
-    """Routed: save the department and finish. Unsure or failed: a person routes it by hand."""
+def _save_routing(db: Session, run: RowMapping, state: dict, settings: Settings) -> None:
+    """Routed: save the department, then the times offered, if the plan looked for any. Unsure or failed:
+    a person routes it by hand."""
+    routing = state["routing"]
     if routing["result"] == "ROUTED":
         workflow.set_department(db, run["id"], routing["department_id"])
-        workflow.set_status(
-            db, run, "COMPLETED", current_step="routed", agent="routing",
-            snapshot={
-                "safety": "ADMIN",
-                "department": routing["department_name"],
-                "visit_type": routing["visit_type"],
-                "changed_to_new": routing["changed_to_new"],
-            },
-        )
+        snapshot = {
+            "safety": "ADMIN",
+            "department": routing["department_name"],
+            "visit_type": routing["visit_type"],
+            "changed_to_new": routing["changed_to_new"],
+        }
+        if "appointment" in state:
+            _save_offer(db, run, state["appointment"], snapshot, settings)
+        else:
+            workflow.set_status(db, run, "COMPLETED", current_step="routed", agent="routing", snapshot=snapshot)
     elif routing["result"] == "LOW_CONFIDENCE":
         reason = f"Not sure which department. Best guess: {routing['department']} ({routing['confidence']:.0%})."
         _escalate(db, run, "LOW_CONFIDENCE", "NORMAL", reason, agent="routing", snapshot={"safety": "ADMIN"})
     else:
         _escalate(db, run, "SYSTEM_FAILURE", "NORMAL", routing["reason"], agent="routing", snapshot={"safety": "ADMIN"})
+
+
+def _save_offer(db: Session, run: RowMapping, offer: dict, snapshot: dict, settings: Settings) -> None:
+    """Times found: hold them and wait for the patient to pick one. None free: finish and say so.
+    Failed: a person books it by hand."""
+    if offer["result"] == "FAILED":
+        _escalate(db, run, "SYSTEM_FAILURE", "NORMAL", offer["reason"], agent="appointment", snapshot=snapshot)
+        return
+
+    held = []
+    if offer["result"] == "OFFERED":
+        # Saved with the new status below, in one commit. A time taken since the search is not held.
+        held = appointment.hold_slots(db, run, offer["slot_ids"], settings.slot_hold_minutes)
+    if held:
+        workflow.set_status(
+            db, run, "WAITING_PATIENT_INPUT", current_step="choose_slot", agent="appointment",
+            snapshot=snapshot | {
+                "offered_slot_ids": held,
+                "asked_from": offer["asked_from"],
+                "asked_to": offer["asked_to"],
+                "exact_match": offer["exact_match"],
+            },
+        )
+    else:
+        workflow.set_status(
+            db, run, "COMPLETED", current_step="no_slots", agent="appointment", snapshot=snapshot | {"no_slots": True}
+        )
 
 
 def _escalate(

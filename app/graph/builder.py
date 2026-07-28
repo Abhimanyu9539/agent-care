@@ -10,13 +10,14 @@ from pathlib import Path
 
 from langgraph.graph import END, START, StateGraph
 
+from app.agents.appointment.agent import offer_slots
 from app.agents.coordinator.agent import coordinate
 from app.agents.routing.agent import route_request
 from app.agents.safety.agent import safety_intake
 from app.graph.state import RequestState, WorkflowContext
 
 # The agents the coordinator can hand a request to, and their graph nodes.
-WORKERS = {"routing": "route_request"}
+WORKERS = {"routing": "route_request", "appointment": "offer_slots"}
 
 
 def after_safety(state: RequestState) -> str:
@@ -32,6 +33,7 @@ def build_graph():
     graph.add_node("safety_intake", safety_intake)
     graph.add_node("coordinator", coordinate)
     graph.add_node("route_request", route_request)
+    graph.add_node("offer_slots", offer_slots)
 
     graph.add_edge(START, "safety_intake")
     graph.add_conditional_edges("safety_intake", after_safety, ["coordinator", END])
