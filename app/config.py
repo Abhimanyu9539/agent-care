@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     max_upload_mb: int = Field(default=10, gt=0)
     sensitive_cancel_window_hours: int = Field(default=24, ge=0)
     routing_confidence_threshold: float = Field(default=0.6, ge=0, le=1)
+    # How many days ahead a patient can book.
+    booking_horizon_days: int = Field(default=30, gt=0)
     job_interval_seconds: int = Field(default=60, ge=0)
 
     langsmith_tracing: bool = False
