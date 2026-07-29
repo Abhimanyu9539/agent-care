@@ -112,6 +112,27 @@ def hold_slots(db: Session, run: RowMapping, slot_ids: list[int], minutes: int) 
     return held
 
 
+def list_offered_slots(db: Session, run_id: int, slot_ids: list[int], time_zone: str) -> list[RowMapping]:
+    """Of the slots offered to a request, those it can still book, in the order offered.
+
+    A slot counts when it is still held for this request, or free again because its hold ran out and
+    nobody took it. One booked or held for someone else since, or already started, is left out.
+    `starts_at` is in the hospital time zone.
+    """
+    rows = db.execute(
+        text(
+            "SELECT s.id, s.start_time AT TIME ZONE :tz AS starts_at, d.full_name AS doctor "
+            "FROM appointment_slots s "
+            "JOIN doctors d ON d.id = s.doctor_id "
+            "WHERE s.id = ANY(:slot_ids) AND s.start_time > now() "
+            f"  AND ((s.status = 'HELD' AND s.held_by_run_id = :run_id) OR {FREE})"
+        ),
+        {"tz": time_zone, "slot_ids": slot_ids, "run_id": run_id},
+    ).mappings().all()
+    by_id = {row["id"]: row for row in rows}
+    return [by_id[slot_id] for slot_id in slot_ids if slot_id in by_id]
+
+
 def list_patient_visits(db: Session, patient_id: int) -> Sequence[RowMapping]:
     """One patient's appointments, oldest first: department, visit type, status and date. No free text."""
     return db.execute(
