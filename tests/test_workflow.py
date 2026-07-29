@@ -8,7 +8,7 @@ The test client waits for background tasks, so each workflow has finished when `
 """
 
 import uuid
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -327,8 +327,9 @@ def test_when_the_routing_llm_fails_the_request_goes_to_staff(app: FastAPI, fake
 
 
 @pytest.fixture
-def bookable_department(app: FastAPI) -> tuple[str, list[int]]:
-    """A department of its own, with one doctor and three free times a week ahead: its code and the slot ids.
+def bookable_department(app: FastAPI) -> tuple[str, list[int], date]:
+    """A department of its own, with one doctor and three free times a week ahead (09:00, 10:00 and 11:00,
+    hospital time): its code, the slot ids and the day.
 
     So these tests never depend on when the seed data was loaded. It is saved for real, because the
     workflow commits; conftest deletes it afterwards.
@@ -356,7 +357,7 @@ def bookable_department(app: FastAPI) -> tuple[str, list[int]]:
             ).scalar_one()
             for at in ("09:00", "10:00", "11:00")
         ]
-    return code, slot_ids
+    return code, slot_ids, week_ahead
 
 
 def _book_in(fake_llm, department_code: str) -> None:
@@ -372,7 +373,7 @@ def _held(app: FastAPI, run_id: int) -> list[int]:
 
 
 def test_a_booking_request_holds_three_times_for_the_patient(app: FastAPI, fake_llm, bookable_department) -> None:
-    code, slot_ids = bookable_department
+    code, slot_ids, _ = bookable_department
     _book_in(fake_llm, code)
 
     run = _submit(_sign_up(app), "I want a visit next week")
@@ -399,14 +400,72 @@ def test_a_booking_request_holds_three_times_for_the_patient(app: FastAPI, fake_
     assert (agent, outcome, [call["tool"] for call in tool_calls]) == ("appointment", "OK", ["search_slots"])
 
 
+def test_the_patient_sees_the_times_held_for_them(app: FastAPI, fake_llm, bookable_department) -> None:
+    code, slot_ids, day = bookable_department
+    _book_in(fake_llm, code)
+    patient = _sign_up(app)
+
+    run = _submit(patient, "I want a visit next week")
+
+    # Best first, in hospital time, as the agent offered them.
+    assert run["offered_slots"] == [
+        {"id": slot_ids[0], "starts_at": f"{day}T09:00:00", "doctor": "Dr. Test"},
+        {"id": slot_ids[1], "starts_at": f"{day}T10:00:00", "doctor": "Dr. Test"},
+        {"id": slot_ids[2], "starts_at": f"{day}T11:00:00", "doctor": "Dr. Test"},
+    ]
+    assert (run["asked_from"], run["asked_to"], run["exact_match"], run["no_slots"]) == (None, None, True, None)
+    assert _sign_up(app).get(f"/api/patient/requests/{run['id']}").status_code == 404  # another patient
+
+
+def test_a_time_taken_since_it_was_offered_is_no_longer_shown(app: FastAPI, fake_llm, bookable_department) -> None:
+    code, (nine, ten, eleven), _ = bookable_department
+    _book_in(fake_llm, code)
+    patient = _sign_up(app)
+    run_id = _submit(patient, "I want a visit next week")["id"]
+    fake_llm.plan = CoordinatorPlan(intent="STATUS", plan=["routing"], reason="Just a question.")
+    someone_else = _submit(_sign_up(app), "Where is my letter?")["id"]  # holds nothing itself
+    with app.state.engine.begin() as connection:
+        # 09:00 was offered to someone else after this hold ran out, but theirs ran out too: free again.
+        connection.execute(
+            text("UPDATE appointment_slots SET held_by_run_id = :run_id, held_until = now() - interval '1 minute' WHERE id = :id"),
+            {"id": nine, "run_id": someone_else},
+        )
+        # 10:00 has been offered to someone else since.
+        connection.execute(
+            text("UPDATE appointment_slots SET held_by_run_id = :run_id, held_until = now() + interval '15 minutes' WHERE id = :id"),
+            {"id": ten, "run_id": someone_else},
+        )
+        # 11:00 has started (as if the patient waited for days).
+        connection.execute(
+            text("UPDATE appointment_slots SET start_time = now() - interval '1 hour', end_time = now() WHERE id = :id"),
+            {"id": eleven},
+        )
+
+    shown = patient.get(f"/api/patient/requests/{run_id}").json()["offered_slots"]
+
+    assert [slot["id"] for slot in shown] == [nine]
+
+
+def test_no_times_are_shown_once_the_request_stops_waiting(app: FastAPI, fake_llm, bookable_department) -> None:
+    code, _, _ = bookable_department
+    _book_in(fake_llm, code)
+    patient = _sign_up(app)
+    run_id = _submit(patient, "I want a visit next week")["id"]
+    with app.state.engine.begin() as connection:
+        connection.execute(text("UPDATE workflow_runs SET status = 'ESCALATED' WHERE id = :id"), {"id": run_id})
+
+    assert patient.get(f"/api/patient/requests/{run_id}").json()["offered_slots"] == []
+
+
 def test_no_free_times_finishes_the_request_without_holding_any(app: FastAPI, fake_llm, bookable_department) -> None:
-    code, _ = bookable_department
+    code, _, _ = bookable_department
     _book_in(fake_llm, code)
     fake_llm.offer = []  # the LLM found nothing to offer
 
     run = _submit(_sign_up(app), "I want a visit next week")
 
     assert run["status"] == "COMPLETED"
+    assert (run["no_slots"], run["offered_slots"]) == (True, [])
     [(current_step, no_slots)] = _rows(
         app, "SELECT current_step, snapshot->'no_slots' FROM workflow_runs WHERE id = :id", run["id"]
     )
@@ -415,7 +474,7 @@ def test_no_free_times_finishes_the_request_without_holding_any(app: FastAPI, fa
 
 
 def test_when_the_appointment_llm_fails_the_request_goes_to_staff(app: FastAPI, fake_llm, bookable_department) -> None:
-    code, _ = bookable_department
+    code, _, _ = bookable_department
     _book_in(fake_llm, code)
     fake_llm.offer = TimeoutError()
 
@@ -430,7 +489,7 @@ def test_when_the_appointment_llm_fails_the_request_goes_to_staff(app: FastAPI, 
 
 
 def test_no_times_are_looked_for_when_routing_is_unsure(app: FastAPI, fake_llm, bookable_department) -> None:
-    code, _ = bookable_department
+    code, _, _ = bookable_department
     _book_in(fake_llm, code)
     fake_llm.route = RoutingVerdict(department=code, visit_type="NEW", confidence=0.3, reason="Unsure.")
 
