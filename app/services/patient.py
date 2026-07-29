@@ -39,12 +39,19 @@ def get_request(db: Session, run_id: int, user_id: int) -> RowMapping | None:
     When the request was routed: `department` (its name), `visit_type`, and `changed_to_new` when the
     patient asked for a follow-up but had never visited that department. `stuck` when it has been
     RUNNING with no progress for 10 minutes.
+    When times were offered: `offered_slot_ids` (best first), `asked_from` and `asked_to` (the days the
+    patient asked for, or None) and `exact_match` (False when the times are on other days).
+    `no_slots` when no free time was found.
     """
     return db.execute(
         text(
             f"SELECT r.id, r.request_text, r.status, r.created_at, {STUCK} AS stuck, r.snapshot->>'safety' AS safety, "
             "       r.snapshot->>'department' AS department, r.snapshot->>'visit_type' AS visit_type, "
-            "       (r.snapshot->>'changed_to_new')::boolean AS changed_to_new "
+            "       (r.snapshot->>'changed_to_new')::boolean AS changed_to_new, "
+            "       r.snapshot->'offered_slot_ids' AS offered_slot_ids, "
+            "       r.snapshot->>'asked_from' AS asked_from, r.snapshot->>'asked_to' AS asked_to, "
+            "       (r.snapshot->>'exact_match')::boolean AS exact_match, "
+            "       (r.snapshot->>'no_slots')::boolean AS no_slots "
             "FROM workflow_runs r JOIN patient_profiles p ON p.id = r.patient_id "
             "WHERE r.id = :run_id AND p.user_id = :user_id"
         ),

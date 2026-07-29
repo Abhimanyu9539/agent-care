@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.auth.deps import require_role
 from app.db.session import get_db
 from app.graph.runner import run_request
+from app.services.appointment import list_offered_slots
 from app.services.patient import create_request, get_request
 
 patient_user = require_role("PATIENT")
@@ -42,12 +43,18 @@ def submit(request: Request, user: User, db: Db, body: NewRequest, background: B
 
 
 @router.get("/requests/{run_id}")
-def show(run_id: int, user: User, db: Db) -> dict:
-    """One request and its status.
+def show(run_id: int, request: Request, user: User, db: Db) -> dict:
+    """One request and its status, with `offered_slots` (id, starts_at in hospital time, doctor): the times
+    the patient can still pick, best first, while the request waits for them. Empty otherwise.
 
     Another patient's request gets the same 404 as a missing one, so the API never reveals which ids exist.
     """
     run = get_request(db, run_id, user["id"])
     if run is None:
         raise HTTPException(status_code=404, detail="Request not found.")
-    return dict(run)
+    shown = dict(run)
+    slot_ids = shown.pop("offered_slot_ids") or []
+    offered = []
+    if run["status"] == "WAITING_PATIENT_INPUT":
+        offered = list_offered_slots(db, run_id, slot_ids, request.app.state.settings.hospital_tz)
+    return shown | {"offered_slots": [dict(slot) for slot in offered]}
