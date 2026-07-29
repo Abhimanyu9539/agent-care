@@ -24,20 +24,53 @@ const DECLINED = [
 
 const VISIT = { NEW: "a new visit", FOLLOW_UP: "a follow-up visit" };
 
-// The title and text of the step the request is at now.
-function nextStep(run) {
-  if (run.stuck) return ["Taking longer than usual", "Something held up your request. Our team will look at it."];
-  if (run.safety === "CLINICAL_ADVICE") return DECLINED;
-  if (run.department && run.changed_to_new) {
+// "Mon 30 Nov" and "9:30 am". Slot times come in hospital time with no time zone, so the browser
+// reads them as its own local time and shows the hospital's clock time, wherever the patient is.
+function slotDay(iso) {
+  return new Date(iso).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" });
+}
+function slotTime(iso) {
+  return new Date(iso).toLocaleTimeString("en-GB", { hour: "numeric", minute: "2-digit", hour12: true });
+}
+
+// "on Sat 21 Nov", or "from Mon 23 Nov to Fri 27 Nov": the days the patient asked for.
+function askedDays(run) {
+  const from = slotDay(`${run.asked_from}T00:00`);
+  if (!run.asked_to || run.asked_to === run.asked_from) return `on ${from}`;
+  return `from ${from} to ${slotDay(`${run.asked_to}T00:00`)}`;
+}
+
+// Where the request was sent, once routing has decided; otherwise null.
+function sentTo(run) {
+  if (!run.department) return null;
+  if (run.changed_to_new) {
     return [
       `Sent to ${run.department}`,
       `You haven't visited ${run.department} with us before, so we'll register this as a new visit.`,
     ];
   }
-  if (run.department) {
-    return [`Sent to ${run.department}`, `The ${run.department} team has your request for ${VISIT[run.visit_type]}.`];
+  return [`Sent to ${run.department}`, `The ${run.department} team has your request for ${VISIT[run.visit_type]}.`];
+}
+
+// The times found for a booking, once the appointment step has looked; otherwise null.
+function timesStep(run) {
+  if (run.no_slots) {
+    return ["No free times", "We couldn't find a free time in the next few weeks. Please call the front desk."];
   }
-  return NEXT_STEP[run.status] ?? [run.status, ""];
+  if (run.status !== "WAITING_PATIENT_INPUT") return null;
+  if (run.offered_slots.length === 0) {
+    return ["Those times have gone", "The times we found have been booked since. Please send your request again."];
+  }
+  const holding = "We're holding them for you for a short while.";
+  if (!run.exact_match) return ["Choose a time", `Nothing is free ${askedDays(run)}, so these are the nearest free times. ${holding}`];
+  return ["Choose a time", `These ${run.department} times are free. ${holding}`];
+}
+
+// The title and text of the step the request is at now.
+function nextStep(run) {
+  if (run.stuck) return ["Taking longer than usual", "Something held up your request. Our team will look at it."];
+  if (run.safety === "CLINICAL_ADVICE") return DECLINED;
+  return timesStep(run) ?? sentTo(run) ?? NEXT_STEP[run.status] ?? [run.status, ""];
 }
 
 // "10:38" for today, "14 Nov 10:38" for an earlier day, in the browser's time zone.
@@ -87,6 +120,8 @@ export default function PatientRequest() {
 
   const [stepTitle, stepText] = nextStep(run);
   const finished = run.status === "COMPLETED";
+  // Once times have been looked for, where the request was sent shows as a done step before them.
+  const routed = timesStep(run) && sentTo(run);
 
   return (
     <PatientLayout title="Your request" subtitle={`WR-${run.id}`}>
@@ -125,11 +160,33 @@ export default function PatientRequest() {
             </p>
           </div>
         </li>
+        {routed && (
+          <li className="done">
+            <span className="marker">
+              <Check aria-hidden="true" />
+            </span>
+            <div>
+              <h2>{routed[0]}</h2>
+              <p>{routed[1]}</p>
+            </div>
+          </li>
+        )}
         <li className={finished ? "done" : "active"}>
           <span className="marker">{finished && <Check aria-hidden="true" />}</span>
           <div>
             <h2>{stepTitle}</h2>
             <p>{stepText}</p>
+            {run.offered_slots.length > 0 && (
+              <ul className="slots">
+                {run.offered_slots.map((slot) => (
+                  <li key={slot.id}>
+                    <span className="slot-day">{slotDay(slot.starts_at)}</span>
+                    <span className="mono">{slotTime(slot.starts_at)}</span>
+                    <span className="muted">{slot.doctor}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         </li>
       </ol>
