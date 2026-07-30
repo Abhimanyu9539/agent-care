@@ -127,8 +127,13 @@ def set_department(db: Session, run_id: int, department_id: int) -> None:
     )
 
 
-def set_status(db: Session, run: RowMapping, status: str, *, current_step: str, snapshot: dict, agent: str) -> None:
-    """Move the run to a new status, with its audit event. Does not commit."""
+def set_status(
+    db: Session, run: RowMapping, status: str, *, current_step: str, snapshot: dict, agent: str | None
+) -> None:
+    """Move the run to a new status, with its audit event. Does not commit.
+
+    `agent` is the agent that made the change, or None when a person did, such as a patient picking a time.
+    """
     db.execute(
         text(
             "UPDATE workflow_runs SET status = :status, current_step = :current_step, "
