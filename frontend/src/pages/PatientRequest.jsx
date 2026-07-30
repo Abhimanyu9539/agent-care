@@ -57,6 +57,7 @@ function timesStep(run) {
   if (run.no_slots) {
     return ["No free times", "We couldn't find a free time in the next few weeks. Please call the front desk."];
   }
+  if (run.appointment) return ["You're booked", "We've saved this visit to your record."];
   if (run.status !== "WAITING_PATIENT_INPUT") return null;
   if (run.offered_slots.length === 0) {
     return ["Those times have gone", "The times we found have been booked since. Please send your request again."];
@@ -86,9 +87,25 @@ export default function PatientRequest() {
   const { id } = useParams();
   const [run, setRun] = useState(null);
   const [error, setError] = useState("");
+  const [chosen, setChosen] = useState(null); // the slot id the patient picked
+  const [booking, setBooking] = useState(false);
+  const [bookError, setBookError] = useState("");
 
   function load() {
     api(`/api/patient/requests/${id}`).then(setRun, (e) => setError(e.message));
+  }
+
+  // Book the time picked. Then load the request again: it shows the booking, or the times still open.
+  function confirm(event, slot) {
+    event.preventDefault();
+    setBooking(true);
+    setBookError("");
+    api(`/api/patient/requests/${id}/reply`, { method: "POST", body: { slot_id: slot.id } })
+      .catch((e) => setBookError(e.message))
+      .finally(() => {
+        setBooking(false);
+        load();
+      });
   }
 
   useEffect(load, [id]);
@@ -122,6 +139,9 @@ export default function PatientRequest() {
   const finished = run.status === "COMPLETED";
   // Once times have been looked for, where the request was sent shows as a done step before them.
   const routed = timesStep(run) && sentTo(run);
+  // The time picked, or the first (best) one until the patient picks.
+  const picked = run.offered_slots.find((slot) => slot.id === chosen) ?? run.offered_slots[0];
+  const saved = run.appointment;
 
   return (
     <PatientLayout title="Your request" subtitle={`WR-${run.id}`}>
@@ -176,16 +196,45 @@ export default function PatientRequest() {
           <div>
             <h2>{stepTitle}</h2>
             <p>{stepText}</p>
-            {run.offered_slots.length > 0 && (
-              <ul className="slots">
-                {run.offered_slots.map((slot) => (
-                  <li key={slot.id}>
-                    <span className="slot-day">{slotDay(slot.starts_at)}</span>
-                    <span className="mono">{slotTime(slot.starts_at)}</span>
-                    <span className="muted">{slot.doctor}</span>
-                  </li>
-                ))}
-              </ul>
+            {picked && (
+              <form className="stack choose" onSubmit={(event) => confirm(event, picked)}>
+                <div className="slots" role="radiogroup" aria-label="Times offered">
+                  {run.offered_slots.map((slot) => (
+                    <label key={slot.id} className="slot">
+                      <input
+                        type="radio"
+                        name="slot"
+                        checked={slot.id === picked.id}
+                        onChange={() => setChosen(slot.id)}
+                      />
+                      <span className="slot-day">{slotDay(slot.starts_at)}</span>
+                      <span className="mono">{slotTime(slot.starts_at)}</span>
+                      <span className="muted">{slot.doctor}</span>
+                    </label>
+                  ))}
+                </div>
+                {bookError && (
+                  <p className="error" role="alert">
+                    {bookError}
+                  </p>
+                )}
+                <button className="btn btn-primary" disabled={booking}>
+                  Confirm {slotDay(picked.starts_at)}, {slotTime(picked.starts_at)}
+                </button>
+              </form>
+            )}
+            {saved && (
+              <div className="booking">
+                <strong>
+                  {slotDay(saved.starts_at)}, {slotTime(saved.starts_at)}
+                </strong>
+                <span>
+                  {saved.department} · {saved.doctor}
+                </span>
+                <span className="mono muted">
+                  APT-{saved.id} · saved {savedAt(saved.created_at)}
+                </span>
+              </div>
             )}
           </div>
         </li>

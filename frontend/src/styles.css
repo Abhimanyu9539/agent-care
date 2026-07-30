@@ -215,12 +215,23 @@ textarea { min-height: 8rem; resize: vertical; line-height: 1.6; }
 .steps h2 { margin-top: .25rem; font-size: var(--text-md); }
 .steps p { margin-top: .125rem; color: var(--muted); }
 
-/* The times offered to the patient: day, time (a saved record, so monospace) and doctor */
-.slots { display: flex; flex-direction: column; gap: .5rem; margin: .875rem 0 0; padding: 0; list-style: none; }
-.slots li { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem 1rem; padding: .75rem 1rem;
-            border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+/* The times offered to the patient, to pick one: day, time (a saved record, so monospace) and doctor */
+.choose { margin-top: .875rem; }
+.choose .btn { align-self: flex-start; }
+.slots { display: flex; flex-direction: column; gap: .5rem; }
+.slot { display: flex; flex-direction: row; flex-wrap: wrap; align-items: baseline; gap: .25rem 1rem; padding: .75rem 1rem;
+        border: 1px solid var(--line); border-radius: 12px; background: var(--surface); color: var(--ink);
+        font-size: var(--text-md); font-weight: 400; cursor: pointer; }
+.slot:has(input:checked) { border-color: var(--teal); background: var(--teal-tint); }
+.slot:has(input:focus-visible) { outline: 2px solid var(--teal); outline-offset: 2px; }
+.slot input { align-self: center; width: 1.125rem; height: 1.125rem; margin: 0; padding: 0; accent-color: var(--teal);
+              box-shadow: none; }
 .slot-day { min-width: 6.5rem; font-weight: 600; }
 .slots .mono { font-size: var(--text-md); }
+
+/* The visit booked, read back from the database */
+.booking { display: flex; flex-direction: column; gap: .25rem; margin-top: .875rem; padding: 1rem;
+           border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
 /* A failed or stuck request on the staff timeline: what went wrong, and the Retry button */
 .retry { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem;
          border-color: var(--urgent-line); }
