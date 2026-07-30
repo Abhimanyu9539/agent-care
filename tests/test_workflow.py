@@ -7,7 +7,9 @@ The fixtures and the test-account cleanup are in conftest.py.
 The test client waits for background tasks, so each workflow has finished when `submit` returns.
 """
 
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -25,6 +27,7 @@ from app.agents.routing.schema import RoutingVerdict
 from app.agents.safety.agent import safety_intake
 from app.graph.state import WorkflowContext
 from app.services import department as department_service
+from app.services.appointment import book_offered_slot
 from app.tools.routing import make_routing_tools
 
 
@@ -500,6 +503,186 @@ def test_no_times_are_looked_for_when_routing_is_unsure(app: FastAPI, fake_llm, 
     assert cases == [("LOW_CONFIDENCE",)]
     nodes = _rows(app, "SELECT node FROM workflow_steps WHERE run_id = :id ORDER BY seq", run["id"])
     assert [node for (node,) in nodes] == ["safety_intake", "coordinator", "route_request", "coordinator"]
+
+
+# Booking
+
+
+def _reply(patient: TestClient, run_id: int, slot_id: int):
+    """The patient picks this time for their request."""
+    return patient.post(f"/api/patient/requests/{run_id}/reply", json={"slot_id": slot_id})
+
+
+def _slots(app: FastAPI, slot_ids: list[int]) -> list[tuple]:
+    """(id, status, held_by_run_id) for these slots, by id."""
+    with app.state.engine.connect() as connection:
+        rows = connection.execute(
+            text("SELECT id, status, held_by_run_id FROM appointment_slots WHERE id = ANY(:ids) ORDER BY id"),
+            {"ids": slot_ids},
+        ).all()
+    return [tuple(row) for row in rows]
+
+
+def test_the_patient_books_one_of_the_times(app: FastAPI, fake_llm, bookable_department) -> None:
+    code, (nine, ten, eleven), day = bookable_department
+    _book_in(fake_llm, code)
+    patient = _sign_up(app)
+    run_id = _submit(patient, "I want a visit next week")["id"]
+
+    response = _reply(patient, run_id, ten)
+
+    assert response.status_code == 200
+    appointment_id = response.json()["appointment_id"]
+    [appointment] = _rows(
+        app,
+        "SELECT a.id, a.status, a.slot_id, d.full_name, dep.code, a.visit_type, a.reason, a.idempotency_key "
+        "FROM appointments a JOIN doctors d ON d.id = a.doctor_id JOIN departments dep ON dep.id = a.department_id "
+        "WHERE a.workflow_run_id = :id",
+        run_id,
+    )
+    assert tuple(appointment) == (
+        appointment_id, "CONFIRMED", ten, "Dr. Test", code, "NEW", f"Booked from request WR-{run_id}", f"{run_id}:book"
+    )
+    # The chosen time is booked; the other two are free again at once, for anyone.
+    assert _slots(app, [nine, ten, eleven]) == [(nine, "AVAILABLE", None), (ten, "BOOKED", None), (eleven, "AVAILABLE", None)]
+    [(status, current_step, booked)] = _rows(
+        app, "SELECT status, current_step, (snapshot->>'appointment_id')::bigint FROM workflow_runs WHERE id = :id", run_id
+    )
+    assert (status, current_step, booked) == ("COMPLETED", "booked", appointment_id)
+    # The patient acted, not an agent.
+    events = _rows(
+        app,
+        "SELECT action, entity_id, actor_agent FROM audit_events "
+        "WHERE workflow_run_id = :id AND action IN ('appointment.book', 'slot.release') ORDER BY action, entity_id",
+        run_id,
+    )
+    assert events == [("appointment.book", appointment_id, None), ("slot.release", nine, None), ("slot.release", eleven, None)]
+    [(change, agent)] = _rows(
+        app,
+        "SELECT metadata, actor_agent FROM audit_events WHERE workflow_run_id = :id "
+        "AND action = 'workflow.status_change' ORDER BY id DESC LIMIT 1",
+        run_id,
+    )
+    assert (change, agent) == ({"from": "WAITING_PATIENT_INPUT", "to": "COMPLETED"}, None)
+
+    # The page shows the booking, read back from the database, and no times to pick any more.
+    shown = patient.get(f"/api/patient/requests/{run_id}").json()
+    assert shown["offered_slots"] == []
+    saved = shown["appointment"]
+    assert {key: saved[key] for key in ("id", "starts_at", "doctor", "department")} == {
+        "id": appointment_id, "starts_at": f"{day}T10:00:00", "doctor": "Dr. Test", "department": "Test Clinic"
+    }
+    assert saved["created_at"]
+
+
+def test_a_time_taken_since_cannot_be_booked(app: FastAPI, fake_llm, bookable_department) -> None:
+    code, (nine, ten, eleven), _ = bookable_department
+    _book_in(fake_llm, code)
+    patient = _sign_up(app)
+    run_id = _submit(patient, "I want a visit next week")["id"]
+    fake_llm.plan = CoordinatorPlan(intent="STATUS", plan=["routing"], reason="Just a question.")
+    someone_else = _submit(_sign_up(app), "Where is my letter?")["id"]  # holds nothing itself
+    with app.state.engine.begin() as connection:
+        # This hold ran out, and 10:00 has been offered to someone else since.
+        connection.execute(
+            text("UPDATE appointment_slots SET held_by_run_id = :run_id, held_until = now() + interval '15 minutes' WHERE id = :id"),
+            {"id": ten, "run_id": someone_else},
+        )
+
+    response = _reply(patient, run_id, ten)
+
+    assert response.status_code == 409
+    assert _rows(app, "SELECT id FROM appointments WHERE workflow_run_id = :id", run_id) == []
+    assert patient.get(f"/api/patient/requests/{run_id}").json()["status"] == "WAITING_PATIENT_INPUT"
+    assert _held(app, run_id) == [nine, eleven]  # the patient can still pick one of these
+
+
+def test_a_time_that_clashes_with_another_visit_cannot_be_booked(app: FastAPI, fake_llm, bookable_department) -> None:
+    code, (_, ten, _), day = bookable_department
+    _book_in(fake_llm, code)
+    patient = _sign_up(app)
+    run_id = _submit(patient, "I want a visit next week")["id"]
+    # Since the times were offered, the patient was booked from 10:15 to 10:45 another way.
+    with app.state.engine.begin() as connection:
+        connection.execute(
+            text(
+                "WITH other AS ("
+                "  INSERT INTO appointment_slots (doctor_id, start_time, end_time, status) "
+                "  SELECT doctor_id, start_time + interval '15 minutes', end_time + interval '15 minutes', 'BOOKED' "
+                "  FROM appointment_slots WHERE id = :ten RETURNING id, doctor_id) "
+                "INSERT INTO appointments (patient_id, department_id, doctor_id, slot_id, visit_type, reason) "
+                "SELECT r.patient_id, d.department_id, other.doctor_id, other.id, 'NEW', 'Test visit' "
+                "FROM other JOIN doctors d ON d.id = other.doctor_id, workflow_runs r WHERE r.id = :run_id"
+            ),
+            {"ten": ten, "run_id": run_id},
+        )
+
+    assert _reply(patient, run_id, ten).status_code == 409
+    assert _rows(app, "SELECT id FROM appointments WHERE workflow_run_id = :id", run_id) == []
+
+
+def test_a_time_that_has_started_cannot_be_booked(app: FastAPI, fake_llm, bookable_department) -> None:
+    code, (nine, _, _), _ = bookable_department
+    _book_in(fake_llm, code)
+    patient = _sign_up(app)
+    run_id = _submit(patient, "I want a visit next week")["id"]
+    with app.state.engine.begin() as connection:  # as if the patient left the page open for days
+        connection.execute(
+            text("UPDATE appointment_slots SET start_time = now() - interval '1 hour', end_time = now() WHERE id = :id"),
+            {"id": nine},
+        )
+
+    assert _reply(patient, run_id, nine).status_code == 409
+    assert _rows(app, "SELECT id FROM appointments WHERE workflow_run_id = :id", run_id) == []
+
+
+def test_only_the_patients_own_offered_times_can_be_booked_once(app: FastAPI, fake_llm, bookable_department) -> None:
+    code, (nine, ten, _), _ = bookable_department
+    _book_in(fake_llm, code)
+    patient = _sign_up(app)
+    run_id = _submit(patient, "I want a visit next week")["id"]
+
+    assert _reply(patient, run_id, 999999999).status_code == 400  # not one of the times offered
+    assert _reply(_sign_up(app), run_id, nine).status_code == 404  # someone else's request
+    assert _reply(patient, run_id, nine).status_code == 200
+    assert _reply(patient, run_id, ten).status_code == 409  # already booked: not waiting any more
+    assert len(_rows(app, "SELECT id FROM appointments WHERE workflow_run_id = :id", run_id)) == 1
+
+
+def test_booking_the_same_request_twice_gives_back_the_first_booking(app: FastAPI, fake_llm, bookable_department) -> None:
+    code, (nine, ten, _), _ = bookable_department
+    _book_in(fake_llm, code)
+    run_id = _submit(_sign_up(app), "I want a visit next week")["id"]
+
+    with app.state.session_factory() as db:
+        first = book_offered_slot(db, run_id, nine)
+        second = book_offered_slot(db, run_id, ten)  # a second click, even on another time
+
+    assert first == second
+    assert _rows(app, "SELECT slot_id FROM appointments WHERE workflow_run_id = :id", run_id) == [(nine,)]
+    assert _slots(app, [ten]) == [(ten, "AVAILABLE", None)]
+
+
+def test_two_patients_booking_the_same_time_at_once_only_one_gets_it(
+    app: FastAPI, fake_llm, bookable_department
+) -> None:
+    code, (nine, _, _), _ = bookable_department
+    # Routed to the test department, but nothing held, so 09:00 is free for both.
+    fake_llm.route = RoutingVerdict(department=code, visit_type="NEW", confidence=0.9, reason="Test.")
+    run_ids = [_submit(_sign_up(app), "Book a visit")["id"] for _ in range(2)]
+    start = threading.Barrier(2, timeout=10)  # fails the test instead of hanging if one thread never gets there
+
+    def book(run_id: int) -> int | None:
+        with app.state.session_factory() as db:
+            start.wait()  # both try at the same moment
+            return book_offered_slot(db, run_id, nine)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(book, run_ids))
+
+    winners = [run_id for run_id, result in zip(run_ids, results) if result is not None]
+    assert len(winners) == 1 and None in results
+    assert _rows(app, "SELECT workflow_run_id FROM appointments WHERE slot_id = :id", nine) == [(winners[0],)]
 
 
 # Failures and retry
