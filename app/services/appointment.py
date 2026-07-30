@@ -6,11 +6,25 @@ from datetime import date, time
 from sqlalchemy import RowMapping, text
 from sqlalchemy.orm import Session
 
-from app.services import audit
+from app.services import audit, workflow
 
 # A slot is free when it is AVAILABLE, or HELD for a request whose hold has run out.
 # Nothing clears run-out holds; every query treats them as free instead, so no background job is needed.
 FREE = "(s.status = 'AVAILABLE' OR (s.status = 'HELD' AND s.held_until <= now()))"
+
+# A slot request :run_id can still take: still held for it, or free again.
+OPEN_TO_RUN = f"((s.status = 'HELD' AND s.held_by_run_id = :run_id) OR {FREE})"
+
+# A slot that leaves at least 15 minutes between it and every confirmed visit patient :patient_id has.
+NO_CLASH = (
+    "NOT EXISTS ( "
+    "  SELECT 1 FROM appointments a "
+    "  JOIN appointment_slots taken ON taken.id = a.slot_id "
+    "  WHERE a.patient_id = :patient_id AND a.status = 'CONFIRMED' "
+    "    AND taken.start_time < s.end_time + interval '15 minutes' "
+    "    AND taken.end_time > s.start_time - interval '15 minutes'"
+    ")"
+)
 
 
 def list_upcoming_slots(db: Session, time_zone: str, limit: int = 200) -> Sequence[RowMapping]:
@@ -59,13 +73,7 @@ def search_free_slots(
             "  AND (s.start_time AT TIME ZONE :tz)::date BETWEEN :date_from AND :date_to "
             "  AND (s.start_time AT TIME ZONE :tz)::time >= :earliest "
             "  AND (s.start_time AT TIME ZONE :tz)::time < :latest "
-            "  AND NOT EXISTS ( "
-            "    SELECT 1 FROM appointments a "
-            "    JOIN appointment_slots taken ON taken.id = a.slot_id "
-            "    WHERE a.patient_id = :patient_id AND a.status = 'CONFIRMED' "
-            "      AND taken.start_time < s.end_time + interval '15 minutes' "
-            "      AND taken.end_time > s.start_time - interval '15 minutes'"
-            "  ) "
+            f"  AND {NO_CLASH} "
             "ORDER BY s.start_time, s.id LIMIT :limit"
         ),
         {
@@ -124,13 +132,121 @@ def list_offered_slots(db: Session, run_id: int, slot_ids: list[int], time_zone:
             "SELECT s.id, s.start_time AT TIME ZONE :tz AS starts_at, d.full_name AS doctor "
             "FROM appointment_slots s "
             "JOIN doctors d ON d.id = s.doctor_id "
-            "WHERE s.id = ANY(:slot_ids) AND s.start_time > now() "
-            f"  AND ((s.status = 'HELD' AND s.held_by_run_id = :run_id) OR {FREE})"
+            f"WHERE s.id = ANY(:slot_ids) AND s.start_time > now() AND {OPEN_TO_RUN}"
         ),
         {"tz": time_zone, "slot_ids": slot_ids, "run_id": run_id},
     ).mappings().all()
     by_id = {row["id"]: row for row in rows}
     return [by_id[slot_id] for slot_id in slot_ids if slot_id in by_id]
+
+
+def book_offered_slot(db: Session, run_id: int, slot_id: int) -> int | None:
+    """Book a time offered to a request, for its patient, and finish the request. Commits.
+
+    Returns the appointment id, or None when the time can't be had any more: taken by someone else,
+    already started, or clashing with a visit the patient has booked since. A request gets one booking:
+    a second call, such as a double click, waits for the first and gets its booking back.
+    """
+    # Lock the request, so two calls for it run one after the other.
+    run = db.execute(
+        text("SELECT id, patient_id, created_by, status, snapshot FROM workflow_runs WHERE id = :id FOR UPDATE"),
+        {"id": run_id},
+    ).mappings().one()
+    key = f"{run_id}:book"
+    booked = db.execute(
+        text("SELECT id FROM appointments WHERE idempotency_key = :key"), {"key": key}
+    ).scalar_one_or_none()
+    if booked is None:
+        booked = _book(db, run, slot_id, key)
+    db.commit()
+    return booked
+
+
+def _book(db: Session, run: RowMapping, slot_id: int, key: str) -> int | None:
+    """Claim the slot, save the appointment, release the request's other times and finish it. Does not commit."""
+    # One statement claims the slot, so two people can never both get it.
+    doctor_id = db.execute(
+        text(
+            "UPDATE appointment_slots s SET status = 'BOOKED', held_by_run_id = NULL, held_until = NULL "
+            f"WHERE s.id = :slot_id AND s.start_time > now() AND {OPEN_TO_RUN} AND {NO_CLASH} "
+            "RETURNING s.doctor_id"
+        ),
+        {"slot_id": slot_id, "run_id": run["id"], "patient_id": run["patient_id"]},
+    ).scalar_one_or_none()
+    if doctor_id is None:
+        return None
+
+    appointment_id = db.execute(
+        text(
+            "INSERT INTO appointments "
+            "  (patient_id, department_id, doctor_id, slot_id, visit_type, reason, workflow_run_id, idempotency_key) "
+            "SELECT :patient_id, department_id, id, :slot_id, :visit_type, :reason, :run_id, :key "
+            "FROM doctors WHERE id = :doctor_id "
+            "RETURNING id"
+        ),
+        {
+            "patient_id": run["patient_id"],
+            "slot_id": slot_id,
+            "visit_type": run["snapshot"]["visit_type"],
+            "reason": f"Booked from request WR-{run['id']}",  # administrative wording only
+            "run_id": run["id"],
+            "key": key,
+            "doctor_id": doctor_id,
+        },
+    ).scalar_one()
+    # The other times offered are free for anyone at once, instead of when their hold runs out.
+    released = db.execute(
+        text(
+            "UPDATE appointment_slots SET status = 'AVAILABLE', held_by_run_id = NULL, held_until = NULL "
+            "WHERE held_by_run_id = :run_id AND status = 'HELD' "
+            "RETURNING id"
+        ),
+        {"run_id": run["id"]},
+    ).scalars().all()
+
+    # The patient acted, not an agent, so no actor_agent.
+    audit.record(
+        db,
+        actor_user_id=run["created_by"],
+        action="appointment.book",
+        entity_type="appointment",
+        entity_id=appointment_id,
+        workflow_run_id=run["id"],
+        metadata={"slot_id": slot_id},
+    )
+    for released_id in released:
+        audit.record(
+            db,
+            actor_user_id=run["created_by"],
+            action="slot.release",
+            entity_type="slot",
+            entity_id=released_id,
+            workflow_run_id=run["id"],
+        )
+    workflow.set_status(
+        db, run, "COMPLETED", current_step="booked", agent=None,
+        snapshot=run["snapshot"] | {"appointment_id": appointment_id},
+    )
+    return appointment_id
+
+
+def get_booking(db: Session, run_id: int, time_zone: str) -> RowMapping | None:
+    """The appointment a request booked, read back from the database, or None.
+
+    `starts_at` is in the hospital time zone; `created_at` is when the booking was saved.
+    """
+    return db.execute(
+        text(
+            "SELECT a.id, s.start_time AT TIME ZONE :tz AS starts_at, d.full_name AS doctor, "
+            "       dep.name AS department, a.created_at "
+            "FROM appointments a "
+            "JOIN appointment_slots s ON s.id = a.slot_id "
+            "JOIN doctors d ON d.id = a.doctor_id "
+            "JOIN departments dep ON dep.id = a.department_id "
+            "WHERE a.workflow_run_id = :run_id"
+        ),
+        {"tz": time_zone, "run_id": run_id},
+    ).mappings().one_or_none()
 
 
 def list_patient_visits(db: Session, patient_id: int) -> Sequence[RowMapping]:
