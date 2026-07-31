@@ -28,6 +28,9 @@ class RequestState(TypedDict):
     # When ROUTED: "department_id", "department_name", "visit_type", and "changed_to_new" when the patient
     # asked for a follow-up but has never visited that department, so it became a new visit.
     routing: NotRequired[dict]
+    # Set by the documents step: {"missing": [{"document_type", "max_age_days"}]}: the mandatory documents
+    # the patient has no usable copy of.
+    documents: NotRequired[dict]
     # Set by the appointment step: {"result": "OFFERED" | "NO_SLOTS" | "FAILED", "reason", ...}.
     # When OFFERED: "slot_ids" (up to 3, best first), "asked_from" and "asked_to" (the days the patient
     # asked for, as YYYY-MM-DD, or None), and "exact_match" (False when the times are on other days).
