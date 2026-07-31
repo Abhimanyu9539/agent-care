@@ -24,6 +24,13 @@ const DECLINED = [
 
 const VISIT = { NEW: "a new visit", FOLLOW_UP: "a follow-up visit" };
 
+// What each document type is called on screen.
+const DOCUMENT_NAMES = {
+  ECG: "ECG", BLOOD_TEST: "Blood test", LIPID_PROFILE: "Lipid profile", IMAGING: "X-ray or scan",
+  DISCHARGE_SUMMARY: "Discharge summary", PRESCRIPTION: "Prescription", REFERRAL: "Referral letter",
+  ID_PROOF: "ID proof", INSURANCE: "Insurance card", OTHER: "Other document",
+};
+
 // "Mon 30 Nov" and "9:30 am". Slot times come in hospital time with no time zone, so the browser
 // reads them as its own local time and shows the hospital's clock time, wherever the patient is.
 function slotDay(iso) {
@@ -239,6 +246,20 @@ export default function PatientRequest() {
           </div>
         </li>
       </ol>
+      {run.missing_documents?.length > 0 && (
+        <section className="card stack">
+          <h2>Documents to bring</h2>
+          <p>The {run.department} team needs these for your visit:</p>
+          <ul>
+            {run.missing_documents.map((doc) => (
+              <li key={doc.document_type}>
+                {DOCUMENT_NAMES[doc.document_type]}
+                {doc.max_age_days ? `, dated in the last ${doc.max_age_days} days` : null}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {another}
     </PatientLayout>
   );

@@ -117,8 +117,8 @@ def _save_outcome(db: Session, run: RowMapping, state: dict, settings: Settings)
 
 
 def _save_routing(db: Session, run: RowMapping, state: dict, settings: Settings) -> None:
-    """Routed: save the department, then the times offered, if the plan looked for any. Unsure or failed:
-    a person routes it by hand."""
+    """Routed: save the department, the documents still needed and the times offered, if the plan looked for
+    them. Unsure or failed: a person routes it by hand."""
     routing = state["routing"]
     if routing["result"] == "ROUTED":
         workflow.set_department(db, run["id"], routing["department_id"])
@@ -128,6 +128,8 @@ def _save_routing(db: Session, run: RowMapping, state: dict, settings: Settings)
             "visit_type": routing["visit_type"],
             "changed_to_new": routing["changed_to_new"],
         }
+        if "documents" in state:
+            snapshot["missing_documents"] = state["documents"]["missing"]
         if "appointment" in state:
             _save_offer(db, run, state["appointment"], snapshot, settings)
         else:

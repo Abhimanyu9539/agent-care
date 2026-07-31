@@ -7,8 +7,9 @@ LangGraph multi-agent patient-care coordination assistant. A patient writes a re
 Every request runs as a LangGraph workflow in the background, right after the patient sends it (`app/graph/`):
 
 1. **Safety** (`app/agents/safety/`). Word rules catch obvious emergencies and medical-advice questions first. If no rule matches, the LLM reads the request. An emergency shows the patient a "Call 112" message and opens an URGENT case for staff. A question about medicines, doses or a diagnosis is politely declined. Only an ordinary request goes on.
-2. **Coordinator** (`app/agents/coordinator/`). Asks the LLM once what the patient wants (book, reschedule, cancel, documents or status) and which agents should handle it. It then hands the request to each agent in turn; every agent reports back to it, and it finishes when the plan is done.
+2. **Coordinator** (`app/agents/coordinator/`). Asks the LLM once what the patient wants (book, reschedule, cancel, documents or status) and which agents should handle it. It then hands the request to each agent in turn; every agent reports back to it, and it finishes when the plan is done. Code keeps the plan in a fixed order (routing, documents, appointment) and drops any agent the request doesn't need: documents only for bookings and document-only requests.
 3. **Routing** (`app/agents/routing/`). The LLM calls two tools, `list_departments` and `get_patient_history`, and picks a department and visit type. Code checks the answer: an unknown department or low confidence goes to staff, and a follow-up for a department the patient has never visited becomes a new visit.
+4. **Documents** (`app/agents/document/`). Plain code, no LLM. It looks up which documents the department needs for this visit type, and lists the mandatory ones the patient has no usable copy of: classified or attached, and recent enough (a lipid profile from the last 180 days, for example). The patient sees them on the request page under "Documents to bring".
 
 Rules the agents always follow:
 

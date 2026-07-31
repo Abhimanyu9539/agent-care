@@ -42,6 +42,8 @@ def get_request(db: Session, run_id: int, user_id: int) -> RowMapping | None:
     When times were offered: `offered_slot_ids` (best first), `asked_from` and `asked_to` (the days the
     patient asked for, or None) and `exact_match` (False when the times are on other days).
     `no_slots` when no free time was found.
+    `missing_documents`: the documents the visit still needs ({"document_type", "max_age_days"}), or None
+    when the plan didn't check them.
     """
     return db.execute(
         text(
@@ -51,7 +53,8 @@ def get_request(db: Session, run_id: int, user_id: int) -> RowMapping | None:
             "       r.snapshot->'offered_slot_ids' AS offered_slot_ids, "
             "       r.snapshot->>'asked_from' AS asked_from, r.snapshot->>'asked_to' AS asked_to, "
             "       (r.snapshot->>'exact_match')::boolean AS exact_match, "
-            "       (r.snapshot->>'no_slots')::boolean AS no_slots "
+            "       (r.snapshot->>'no_slots')::boolean AS no_slots, "
+            "       r.snapshot->'missing_documents' AS missing_documents "
             "FROM workflow_runs r JOIN patient_profiles p ON p.id = r.patient_id "
             "WHERE r.id = :run_id AND p.user_id = :user_id"
         ),
