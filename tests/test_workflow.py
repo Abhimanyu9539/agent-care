@@ -236,6 +236,62 @@ def test_code_checks_the_coordinators_plan(intent: str, plan: list[str], checked
     assert check_plan(intent, plan) == checked
 
 
+@pytest.mark.parametrize(
+    ("intent", "plan", "checked"),
+    [
+        ("BOOK", ["routing", "appointment", "documents"], ["routing", "documents", "appointment"]),  # documents before booking
+        ("DOCUMENTS_ONLY", ["documents", "appointment"], ["routing", "documents"]),  # nothing to book
+        ("CANCEL", ["routing", "documents"], ["routing"]),  # a cancelled visit needs no documents
+    ],
+)
+def test_code_checks_where_the_documents_step_goes(intent: str, plan: list[str], checked: list[str]) -> None:
+    assert check_plan(intent, plan) == checked
+
+
+def test_the_documents_step_runs_after_routing(app: FastAPI, fake_llm) -> None:
+    # Seed data: a new physiotherapy visit needs a referral, and a new test patient has none.
+    fake_llm.plan = CoordinatorPlan(intent="BOOK", plan=["routing", "documents"], reason="Book a visit.")
+    fake_llm.route = RoutingVerdict(department="physiotherapy", visit_type="NEW", confidence=0.9, reason="Test.")
+
+    run = _submit(_sign_up(app), "I'd like to book physiotherapy sessions")
+
+    steps = _rows(app, "SELECT agent, node, output FROM workflow_steps WHERE run_id = :id ORDER BY seq", run["id"])
+    assert [step[:2] for step in steps] == [
+        ("safety", "safety_intake"), ("coordinator", "coordinator"), ("routing", "route_request"),
+        ("coordinator", "coordinator"), ("documents", "check_documents"), ("coordinator", "coordinator"),
+    ]
+    assert steps[4][2] == {"documents": {"missing": [{"document_type": "REFERRAL", "max_age_days": None}]}}
+
+
+def test_the_patient_sees_the_documents_still_needed(app: FastAPI, fake_llm) -> None:
+    fake_llm.plan = CoordinatorPlan(intent="BOOK", plan=["routing", "documents"], reason="Book a visit.")
+    fake_llm.route = RoutingVerdict(department="physiotherapy", visit_type="NEW", confidence=0.9, reason="Test.")
+
+    run = _submit(_sign_up(app), "I'd like to book physiotherapy sessions")
+
+    assert run["status"] == "COMPLETED"
+    assert run["missing_documents"] == [{"document_type": "REFERRAL", "max_age_days": None}]
+
+
+def test_without_the_documents_step_there_is_no_list(app: FastAPI, fake_llm) -> None:
+    run = _submit(_sign_up(app), "Where is my letter?")  # the fake plan is routing only
+    assert run["missing_documents"] is None
+
+
+def test_the_documents_list_stays_after_booking(app: FastAPI, fake_llm, bookable_department) -> None:
+    code, slot_ids, _ = bookable_department
+    fake_llm.plan = CoordinatorPlan(intent="BOOK", plan=["routing", "documents", "appointment"], reason="Book a visit.")
+    fake_llm.route = RoutingVerdict(department=code, visit_type="NEW", confidence=0.9, reason="Test.")
+    patient = _sign_up(app)
+    run_id = patient.post("/api/patient/requests", json={"request_text": "I want a visit next week"}).json()["id"]
+
+    patient.post(f"/api/patient/requests/{run_id}/reply", json={"slot_id": slot_ids[0]})
+
+    run = patient.get(f"/api/patient/requests/{run_id}").json()
+    assert run["appointment"] is not None
+    assert run["missing_documents"] == []  # the test clinic needs nothing; the list is kept, not dropped
+
+
 def test_the_coordinator_can_only_plan_agents_that_exist() -> None:
     with pytest.raises(ValidationError):
         CoordinatorPlan(intent="BOOK", plan=["billing"], reason="No such agent.")
