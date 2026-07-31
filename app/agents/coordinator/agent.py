@@ -43,12 +43,18 @@ def coordinate(state: RequestState, runtime: Runtime[WorkflowContext]) -> dict:
     return {"coordinator": coordinator, **next_agent(plan), "llm_meta": llm_meta | tokens}
 
 
+# The order the agents always run in: documents before booking, so the patient sees what's missing
+# while choosing a time.
+ORDER = ["routing", "documents", "appointment"]
+# The intents each agent is for. Routing is for every request.
+NEEDED_FOR = {"documents": {"BOOK", "DOCUMENTS_ONLY"}, "appointment": {"BOOK"}}
+
+
 def check_plan(intent: str, plan: list[str]) -> list[str]:
-    """Never trust the LLM blindly: routing always comes first, each agent runs once, and appointment only books."""
-    later = [agent for agent in dict.fromkeys(plan) if agent != "routing"]
-    if intent != "BOOK":
-        later = [agent for agent in later if agent != "appointment"]  # only a booking needs free times, for now
-    return ["routing", *later]
+    """Never trust the LLM blindly: routing always runs first, the agents run once each in a fixed order,
+    and an agent the intent doesn't need is dropped (only a booking needs free times, for now)."""
+    wanted = {"routing", *plan}
+    return [agent for agent in ORDER if agent in wanted and intent in NEEDED_FOR.get(agent, {intent})]
 
 
 def next_agent(plan: list[str]) -> dict:

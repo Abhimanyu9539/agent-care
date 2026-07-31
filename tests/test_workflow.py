@@ -217,7 +217,7 @@ def test_the_coordinator_hands_the_request_to_routing_and_finishes(app: FastAPI,
     assert first_turn[2]["coordinator"] == {
         "result": "PLANNED", "intent": "RESCHEDULE", "plan": ["routing"], "reason": "Move a visit."
     }
-    assert first_turn[2]["next_agent"] == "routing" and first_turn[3]["prompt_version"] == "coordinator-v2"
+    assert first_turn[2]["next_agent"] == "routing" and first_turn[3]["prompt_version"] == "coordinator-v3"
     # The last turn just follows the plan: no LLM call.
     assert (last_turn[2], last_turn[3]) == ({"next_agent": "finish", "plan": []}, None)
     assert _rows(app, "SELECT intent FROM workflow_runs WHERE id = :id", run["id"]) == [("RESCHEDULE",)]

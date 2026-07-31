@@ -21,6 +21,7 @@ AGENTS = {
     "safety_intake": "safety",
     "coordinator": "coordinator",
     "route_request": "routing",
+    "check_documents": "documents",
     "offer_slots": "appointment",
 }
 
