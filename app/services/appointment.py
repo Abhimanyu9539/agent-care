@@ -262,3 +262,24 @@ def list_patient_visits(db: Session, patient_id: int) -> Sequence[RowMapping]:
         ),
         {"patient_id": patient_id},
     ).mappings().all()
+
+
+def list_patient_appointments(db: Session, user_id: int, time_zone: str) -> Sequence[RowMapping]:
+    """This patient user's appointments, soonest first. Cancelled ones and the old times of moved ones are left out.
+
+    `starts_at` is in the hospital time zone; `upcoming` is True when the visit has not started yet.
+    """
+    return db.execute(
+        text(
+            "SELECT a.id, s.start_time AT TIME ZONE :tz AS starts_at, a.status, a.visit_type, "
+            "       dep.name AS department, d.full_name AS doctor, s.start_time > now() AS upcoming "
+            "FROM appointments a "
+            "JOIN patient_profiles p ON p.id = a.patient_id "
+            "JOIN appointment_slots s ON s.id = a.slot_id "
+            "JOIN doctors d ON d.id = a.doctor_id "
+            "JOIN departments dep ON dep.id = a.department_id "
+            "WHERE p.user_id = :user_id AND a.status NOT IN ('CANCELLED', 'RESCHEDULED') "
+            "ORDER BY s.start_time, a.id"
+        ),
+        {"tz": time_zone, "user_id": user_id},
+    ).mappings().all()

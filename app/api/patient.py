@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.auth.deps import require_role
 from app.db.session import get_db
 from app.graph.runner import run_request
-from app.services.appointment import book_offered_slot, get_booking, list_offered_slots
+from app.services.appointment import book_offered_slot, get_booking, list_offered_slots, list_patient_appointments
 from app.services.patient import create_request, get_request
 
 patient_user = require_role("PATIENT")
@@ -68,6 +68,22 @@ def show(run_id: int, request: Request, user: User, db: Db) -> dict:
         "offered_slots": [dict(slot) for slot in offered],
         "appointment": dict(booking) if booking else None,
     }
+
+
+@router.get("/appointments")
+def appointments(request: Request, user: User, db: Db) -> dict:
+    """The patient's appointments: `upcoming` (soonest first) and `past` (latest first). Each has id,
+    starts_at (hospital time), status, visit_type, department and doctor. Cancelled visits and the old
+    times of moved ones are left out.
+    """
+    upcoming, past = [], []
+    for row in list_patient_appointments(db, user["id"], request.app.state.settings.hospital_tz):
+        visit = dict(row)
+        if visit.pop("upcoming"):
+            upcoming.append(visit)
+        else:
+            past.insert(0, visit)  # latest first
+    return {"upcoming": upcoming, "past": past}
 
 
 @router.post("/requests/{run_id}/reply")
