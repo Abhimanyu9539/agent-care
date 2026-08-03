@@ -5,7 +5,8 @@ import { Avatar, Logo, SafetyNote, useFocusOnOpen } from "./ui.jsx";
 
 // The patient pages: a top bar, one narrow column, and the safety note at the end.
 // With a `title`, the top bar shows a back link and that title instead of the logo.
-export default function PatientLayout({ title, subtitle, children }) {
+// `wide` gives the page room for two columns on wide screens, as the home page uses.
+export default function PatientLayout({ title, subtitle, wide = false, children }) {
   const { user } = useOutletContext();
   const main = useFocusOnOpen();
 
@@ -23,7 +24,7 @@ export default function PatientLayout({ title, subtitle, children }) {
             </div>
           </div>
         ) : (
-          <div className="topbar-inner">
+          <div className={wide ? "topbar-inner wide" : "topbar-inner"}>
             <Link to="/patient" className="logo-link">
               <Logo />
             </Link>
@@ -34,7 +35,7 @@ export default function PatientLayout({ title, subtitle, children }) {
           </div>
         )}
       </header>
-      <main className="patient-main" ref={main} tabIndex={-1}>
+      <main className={wide ? "patient-main wide" : "patient-main"} ref={main} tabIndex={-1}>
         {children}
         <SafetyNote />
       </main>

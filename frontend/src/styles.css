@@ -232,6 +232,71 @@ textarea { min-height: 8rem; resize: vertical; line-height: 1.6; }
 /* The visit booked, read back from the database */
 .booking { display: flex; flex-direction: column; gap: .25rem; margin-top: .875rem; padding: 1rem;
            border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+/* The patient home: one column on phones; on wide screens the request sits beside the visits and stays in view */
+.patient-main.wide, .topbar-inner.wide { max-width: 72rem; }
+.dashboard { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.5rem;
+             grid-template-areas: "greeting" "next" "request" "visits"; }
+.dash-greeting { grid-area: greeting; }
+.dash-next { grid-area: next; }
+.dash-request { grid-area: request; display: flex; flex-direction: column; gap: 1.5rem; }
+.dash-visits { grid-area: visits; }
+
+/* The next visit, cut like the slip a front desk hands over: when on top, then a tear line,
+   then the stub with where, who and the saved appointment number */
+.slip { position: relative; overflow: hidden; border-radius: 20px; color: var(--on-teal);
+        background: radial-gradient(120% 120% at 0% 0%, var(--teal) 0%, var(--teal-dark) 100%); }
+.slip h2 { color: var(--on-teal-soft); font-size: var(--text-sm); font-weight: 500; }
+.slip-main { display: flex; flex-direction: column; padding: 1.25rem 1.5rem 1.5rem; }
+.slip-top { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.slip-when { padding: .1875rem .75rem; border-radius: 999px; background: rgb(255 255 255 / .16);
+             font-size: var(--text-sm); font-weight: 600; white-space: nowrap; }
+.slip-day { margin-top: 1.25rem; font-size: var(--text-2xl); font-weight: 600; line-height: 1.15; letter-spacing: -0.015em; }
+.slip-time { margin-top: .375rem; color: var(--on-teal-soft); font-size: var(--text-lg); font-weight: 500; }
+.slip-stub { position: relative; display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between;
+             gap: .75rem 1.5rem; padding: 1.125rem 1.5rem 1.25rem; border-top: 2px dashed rgb(255 255 255 / .3); }
+/* The punched notches at each end of the tear line */
+.slip-stub::before, .slip-stub::after { content: ""; position: absolute; top: calc(-.75rem - 1px); width: 1.5rem;
+                                         height: 1.5rem; border-radius: 50%; background: var(--ground); }
+.slip-stub::before { left: -.75rem; }
+.slip-stub::after { right: -.75rem; }
+.slip-stub p { color: var(--on-teal-soft); }
+.slip-stub .slip-dept { color: var(--on-teal); font-size: var(--text-lg); font-weight: 600; }
+.slip-ref { text-align: right; }
+.slip-ref .mono { color: var(--on-teal); }
+/* No visit booked: a quiet card that offers to start one */
+.slip-empty { display: flex; flex-direction: column; align-items: flex-start; gap: .5rem; padding: 1.5rem;
+              border: 1px solid var(--line); background: var(--surface); color: var(--ink); }
+.slip-empty h2 { color: var(--ink); font-size: var(--text-lg); font-weight: 600; }
+.slip-empty p { color: var(--muted); }
+.slip-empty .btn { margin-top: .5rem; }
+.slip-placeholder { min-height: 14rem; border-radius: 20px; background: var(--teal-tint); }
+
+/* Every visit, with a date leaf beside each: teal for those coming up, grey for those past */
+.agenda { display: flex; flex-direction: column; gap: 1.25rem; padding: 1.5rem; border: 1px solid var(--line);
+          border-radius: 16px; background: var(--surface); }
+.agenda-group { display: flex; flex-direction: column; gap: .25rem; }
+.agenda-group h3 { display: flex; align-items: center; gap: .5rem; color: var(--muted); font-size: var(--text-sm); font-weight: 600; }
+.count { min-width: 1.5rem; padding: 0 .4375rem; border-radius: 999px; background: var(--subtle); color: var(--ink);
+         font-size: var(--text-sm); text-align: center; }
+.agenda-list { margin: 0; padding: 0; list-style: none; }
+.agenda-row { display: grid; grid-template-columns: 3.5rem minmax(0, 1fr) auto; align-items: center; gap: 1rem;
+              padding: .875rem 0; border-top: 1px solid var(--line); }
+.agenda-row:first-child { border-top: 0; }
+.agenda-row p { color: var(--muted); font-size: var(--text-sm); }
+.agenda-row .agenda-title { color: var(--ink); font-size: var(--text-md); font-weight: 600; }
+.leaf { display: flex; flex-direction: column; align-items: center; padding: .375rem 0; border-radius: 10px;
+        background: var(--teal-tint); color: var(--teal); line-height: 1.15; }
+.leaf small { font-size: var(--text-xs); font-weight: 500; }
+.leaf strong { font-size: var(--text-lg); font-weight: 600; }
+.past .leaf { background: var(--subtle); color: var(--ink-soft); }
+
+@media (min-width: 960px) {
+  .dashboard { grid-template-columns: minmax(0, 7fr) minmax(0, 6fr); grid-template-rows: auto auto 1fr;
+               grid-template-areas: "greeting greeting" "request next" "request visits"; column-gap: 2rem; align-items: start; }
+  .dash-request { position: sticky; top: 1.5rem; }
+  .dash-greeting h1 { font-size: var(--text-2xl); }
+}
+
 /* A failed or stuck request on the staff timeline: what went wrong, and the Retry button */
 .retry { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem;
          border-color: var(--urgent-line); }
