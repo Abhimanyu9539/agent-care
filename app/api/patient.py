@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, UploadFile
 from pydantic import BaseModel
 from sqlalchemy import RowMapping
 from sqlalchemy.orm import Session
@@ -11,6 +11,7 @@ from app.auth.deps import require_role
 from app.db.session import get_db
 from app.graph.runner import run_request
 from app.services.appointment import book_offered_slot, get_booking, list_offered_slots, list_patient_appointments
+from app.services.document import FileTooLarge, UnsupportedFileType, check_file, list_request_documents, save_upload
 from app.services.patient import create_request, get_request
 
 patient_user = require_role("PATIENT")
@@ -51,6 +52,7 @@ def show(run_id: int, request: Request, user: User, db: Db) -> dict:
     """One request and its status, with `offered_slots` (id, starts_at in hospital time, doctor): the times
     the patient can still pick, best first, while the request waits for them. Empty otherwise.
     `appointment` is the booking it made (id, starts_at, doctor, department, created_at), or None.
+    `documents` are the files sent with it (id, filename, status, created_at), oldest first.
 
     Another patient's request gets the same 404 as a missing one, so the API never reveals which ids exist.
     """
@@ -67,6 +69,7 @@ def show(run_id: int, request: Request, user: User, db: Db) -> dict:
     return shown | {
         "offered_slots": [dict(slot) for slot in offered],
         "appointment": dict(booking) if booking else None,
+        "documents": list_request_documents(db, run_id),
     }
 
 
@@ -104,3 +107,36 @@ def reply(run_id: int, user: User, db: Db, body: SlotChoice) -> dict:
     if appointment_id is None:
         raise HTTPException(status_code=409, detail="That time was just taken. Please pick another.")
     return {"appointment_id": appointment_id}
+
+
+@router.post("/requests/{run_id}/documents", status_code=201)
+def upload_document(run_id: int, request: Request, user: User, db: Db, file: UploadFile) -> dict:
+    """Save a file the patient sent with this request. Returns {"id", "status"}: RECEIVED, or DUPLICATE when
+    the patient already sent the same file.
+
+    404 for someone else's request, 400 when the file is not a PDF, PNG or JPEG, 413 when it is over the limit.
+    """
+    if get_request(db, run_id, user["id"]) is None:
+        raise HTTPException(status_code=404, detail="Request not found.")
+    settings = request.app.state.settings
+    # At most one byte past the limit: enough to tell a file is too big without reading all of it.
+    content = file.file.read(settings.max_upload_mb * 1024 * 1024 + 1)
+    try:
+        mime_type = check_file(content, max_upload_mb=settings.max_upload_mb)
+    except FileTooLarge:
+        raise HTTPException(
+            status_code=413, detail=f"Please send a file of at most {settings.max_upload_mb} MB."
+        ) from None
+    except UnsupportedFileType:
+        raise HTTPException(status_code=400, detail="Please send a PDF, PNG or JPEG file.") from None
+    document = save_upload(
+        db,
+        run_id=run_id,
+        user_id=user["id"],
+        filename=file.filename or "upload",
+        content=content,
+        mime_type=mime_type,
+        upload_dir=settings.upload_dir,
+    )
+    db.commit()
+    return document
