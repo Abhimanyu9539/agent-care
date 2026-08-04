@@ -45,6 +45,12 @@ def app() -> Iterator[FastAPI]:
         connection.execute(text(f"DELETE FROM audit_events WHERE actor_user_id IN ({TEST_USERS})"))
         connection.execute(
             text(
+                "DELETE FROM patient_documents WHERE patient_id IN "
+                f"(SELECT id FROM patient_profiles WHERE user_id IN ({TEST_USERS}))"
+            )
+        )
+        connection.execute(
+            text(
                 "DELETE FROM escalations WHERE patient_id IN "
                 f"(SELECT id FROM patient_profiles WHERE user_id IN ({TEST_USERS}))"
             )
