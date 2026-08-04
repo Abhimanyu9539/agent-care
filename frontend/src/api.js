@@ -1,10 +1,12 @@
 // Every call to the FastAPI backend goes through here. It sends and receives JSON.
 // The session cookie goes along by itself, because the API is on the same origin.
+// A FormData body (a file upload) goes as it is: the browser sets its multipart Content-Type itself.
 export async function api(path, { method = "GET", body } = {}) {
+  const json = body !== undefined && !(body instanceof FormData);
   const response = await fetch(path, {
     method,
-    headers: body === undefined ? {} : { "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: json ? { "Content-Type": "application/json" } : {},
+    body: json ? JSON.stringify(body) : body,
   });
   // 204 and non-JSON errors (such as a proxy error while the backend is down) have no JSON body.
   const data = await response.json().catch(() => null);

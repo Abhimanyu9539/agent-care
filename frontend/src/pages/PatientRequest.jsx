@@ -31,6 +31,10 @@ const DOCUMENT_NAMES = {
   ID_PROOF: "ID proof", INSURANCE: "Insurance card", OTHER: "Other document",
 };
 
+// What the patient is told about a file just uploaded, and how each file sent reads in the list.
+const UPLOADED = { RECEIVED: "Received, we'll check it.", DUPLICATE: "You've already sent this file." };
+const FILE_STATUS = { RECEIVED: "Received", DUPLICATE: "Already sent" };
+
 // "Mon 30 Nov" and "9:30 am". Slot times come in hospital time with no time zone, so the browser
 // reads them as its own local time and shows the hospital's clock time, wherever the patient is.
 function slotDay(iso) {
@@ -97,6 +101,9 @@ export default function PatientRequest() {
   const [chosen, setChosen] = useState(null); // the slot id the patient picked
   const [booking, setBooking] = useState(false);
   const [bookError, setBookError] = useState("");
+  const [uploading, setUploading] = useState(false);
+  const [uploadNotice, setUploadNotice] = useState("");
+  const [uploadError, setUploadError] = useState("");
 
   function load() {
     api(`/api/patient/requests/${id}`).then(setRun, (e) => setError(e.message));
@@ -111,6 +118,25 @@ export default function PatientRequest() {
       .catch((e) => setBookError(e.message))
       .finally(() => {
         setBooking(false);
+        load();
+      });
+  }
+
+  // Send the file picked. Then load the request again, so the list of files sent shows it.
+  function upload(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    setUploading(true);
+    setUploadNotice("");
+    setUploadError("");
+    api(`/api/patient/requests/${id}/documents`, { method: "POST", body: new FormData(form) })
+      .then((document) => {
+        setUploadNotice(UPLOADED[document.status]);
+        form.reset();
+      })
+      .catch((e) => setUploadError(e.message))
+      .finally(() => {
+        setUploading(false);
         load();
       });
   }
@@ -258,6 +284,38 @@ export default function PatientRequest() {
               </li>
             ))}
           </ul>
+          <form className="stack" onSubmit={upload}>
+            <label>
+              Send a copy (PDF, PNG or JPEG)
+              <input type="file" name="file" accept="application/pdf,image/png,image/jpeg" required />
+            </label>
+            {uploadError && (
+              <p className="error" role="alert">
+                {uploadError}
+              </p>
+            )}
+            <div role="status" className="live">
+              {uploadNotice && <p className="notice">{uploadNotice}</p>}
+            </div>
+            <button className="btn btn-primary" disabled={uploading}>
+              Upload
+            </button>
+          </form>
+          {run.documents.length > 0 && (
+            <>
+              <p>Files you've sent:</p>
+              <ul>
+                {run.documents.map((doc) => (
+                  <li key={doc.id}>
+                    {doc.filename}{" "}
+                    <span className="mono muted">
+                      · {FILE_STATUS[doc.status] ?? doc.status} · {savedAt(doc.created_at)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
         </section>
       )}
       {another}
