@@ -57,6 +57,43 @@ def check_plan(intent: str, plan: list[str]) -> list[str]:
     return [agent for agent in ORDER if agent in wanted and intent in NEEDED_FOR.get(agent, {intent})]
 
 
+# The agents the coordinator can hand a request to. Each saves its result in the state under its own name.
+AGENTS = ("routing", "documents", "appointment")
+
+
+def check_turn(intent: str, picked: str, done: set[str]) -> str:
+    """The agent that really runs next, given the one the LLM picked and the agents that already ran.
+
+    Every request is routed first. After that, finishing, an agent that already ran, or one the intent
+    doesn't need all end the request.
+    """
+    if "routing" not in done:
+        return "routing"
+    if picked == "finish" or picked in done or intent not in NEEDED_FOR.get(picked, {intent}):
+        return "finish"
+    return picked
+
+
+def progress(state: RequestState) -> str:
+    """What the agents have reported so far, one line each, as codes only: never the patient's words,
+    an id or an LLM's free text. Empty before any agent has reported."""
+    lines = []
+    if routing := state.get("routing"):
+        line = f"routing: {routing['result']}"
+        if routing["result"] == "ROUTED":
+            line += f" to {routing['department_name']}, {routing['visit_type']} visit"
+        lines.append(line)
+    if documents := state.get("documents"):
+        missing = [doc["document_type"] for doc in documents["missing"]]
+        lines.append(f"documents: missing {', '.join(missing)}" if missing else "documents: nothing missing")
+    if appointment := state.get("appointment"):
+        line = f"appointment: {appointment['result']}"
+        if appointment["result"] == "OFFERED":
+            line += f" {len(appointment['slot_ids'])} times"
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def next_agent(plan: list[str]) -> dict:
     """Hand the request to the next agent in the plan, or finish when none are left."""
     if plan:

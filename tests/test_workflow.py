@@ -21,8 +21,8 @@ from langgraph.runtime import Runtime
 from pydantic import ValidationError
 from sqlalchemy import text
 
-from app.agents.coordinator.agent import check_plan
-from app.agents.coordinator.schema import CoordinatorPlan
+from app.agents.coordinator.agent import check_plan, check_turn, progress
+from app.agents.coordinator.schema import CoordinatorPlan, CoordinatorTurn
 from app.agents.routing.schema import RoutingVerdict
 from app.agents.safety.agent import safety_intake
 from app.graph.state import WorkflowContext
@@ -246,6 +246,78 @@ def test_code_checks_the_coordinators_plan(intent: str, plan: list[str], checked
 )
 def test_code_checks_where_the_documents_step_goes(intent: str, plan: list[str], checked: list[str]) -> None:
     assert check_plan(intent, plan) == checked
+
+
+@pytest.mark.parametrize(
+    ("intent", "picked", "done", "runs"),
+    [
+        ("BOOK", "appointment", {"routing"}, "appointment"),
+        ("BOOK", "appointment", set(), "routing"),  # routing always comes first
+        ("STATUS", "finish", set(), "routing"),  # every request goes through routing
+        ("BOOK", "routing", {"routing"}, "finish"),  # each agent once
+        ("BOOK", "appointment", {"routing", "appointment"}, "finish"),  # each agent once
+        ("STATUS", "appointment", {"routing"}, "finish"),  # only a booking needs free times
+        ("BOOK", "finish", {"routing"}, "finish"),
+    ],
+)
+def test_code_checks_each_turn(intent: str, picked: str, done: set[str], runs: str) -> None:
+    assert check_turn(intent, picked, done) == runs
+
+
+@pytest.mark.parametrize(
+    ("intent", "picked", "done", "runs"),
+    [
+        ("BOOK", "documents", {"routing"}, "documents"),
+        ("BOOK", "documents", {"routing", "appointment"}, "documents"),  # the LLM decides the order
+        ("BOOK", "documents", set(), "routing"),  # documents need a department
+        ("DOCUMENTS_ONLY", "documents", {"routing"}, "documents"),
+        ("DOCUMENTS_ONLY", "appointment", {"routing"}, "finish"),  # nothing to book
+        ("CANCEL", "documents", {"routing"}, "finish"),  # a cancelled visit needs no documents
+    ],
+)
+def test_code_checks_when_the_documents_step_can_run(intent: str, picked: str, done: set[str], runs: str) -> None:
+    assert check_turn(intent, picked, done) == runs
+
+
+def test_the_coordinator_sees_what_the_agents_reported_as_codes_only() -> None:
+    state = {
+        "run_id": 1, "request_text": "Book me in, I am Test Patient", "patient_id": 7, "patient_name": "Test Patient",
+        "routing": {
+            "result": "ROUTED", "department_name": "Cardiology", "visit_type": "FOLLOW_UP",
+            "reason": "Free text from the routing LLM.",
+        },
+        "documents": {"missing": [
+            {"document_type": "LIPID_PROFILE", "max_age_days": 180}, {"document_type": "ECG", "max_age_days": None},
+        ]},
+        "appointment": {"result": "OFFERED", "slot_ids": [11, 12, 13], "reason": "Free text from the appointment LLM."},
+    }
+    # Codes only: never the request, the name, an id or an LLM's free text.
+    assert progress(state) == (
+        "routing: ROUTED to Cardiology, FOLLOW_UP visit\n"
+        "documents: missing LIPID_PROFILE, ECG\n"
+        "appointment: OFFERED 3 times"
+    )
+
+
+@pytest.mark.parametrize(
+    ("reported", "summary"),
+    [
+        ({}, ""),  # the first turn: nothing yet
+        ({"documents": {"missing": []}}, "documents: nothing missing"),
+        ({"appointment": {"result": "NO_SLOTS", "reason": "Free text."}}, "appointment: NO_SLOTS"),
+        ({"appointment": {"result": "FAILED", "reason": "Free text."}}, "appointment: FAILED"),
+    ],
+)
+def test_the_coordinator_sees_each_outcome(reported: dict, summary: str) -> None:
+    assert progress(reported) == summary
+
+
+def test_the_coordinator_can_only_name_agents_that_exist() -> None:
+    assert CoordinatorTurn(intent="BOOK", next_agent="finish", reason="Done.").next_agent == "finish"
+    with pytest.raises(ValidationError):
+        CoordinatorTurn(intent="BOOK", next_agent="billing", reason="No such agent.")
+    with pytest.raises(ValidationError):
+        CoordinatorTurn(intent="REFUND", next_agent="routing", reason="No such intent.")
 
 
 def test_the_documents_step_runs_after_routing(app: FastAPI, fake_llm) -> None:
