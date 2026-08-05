@@ -24,7 +24,7 @@ from sqlalchemy import text  # noqa: E402
 from app.agents.appointment import agent as appointment_agent  # noqa: E402
 from app.agents.appointment.schema import SlotOffer  # noqa: E402
 from app.agents.coordinator import agent as coordinator_agent  # noqa: E402
-from app.agents.coordinator.schema import CoordinatorPlan  # noqa: E402
+from app.agents.coordinator.schema import CoordinatorTurn  # noqa: E402
 from app.agents.routing import agent as routing_agent  # noqa: E402
 from app.agents.routing.schema import RoutingVerdict  # noqa: E402
 from app.agents.safety import agent as safety_agent  # noqa: E402
@@ -93,34 +93,41 @@ def client(app: FastAPI) -> TestClient:
 class FakeLLM:
     """Stands in for the safety, coordinator, routing and appointment LLMs, and remembers every text it was sent.
 
-    Safety answers `category`. The coordinator answers `plan`, routing answers `route`;
-    either raises its answer instead when it is an exception. The appointment LLM really calls
-    search_slots for the next 14 days, then offers `offer`: the first 3 times found when it is None,
-    these slot ids when it is a list, or raises it when it is an exception.
+    Safety answers `category`. The coordinator answers `intent`, and on each turn the agent at that turn's
+    place in `plan` (turn 0 before any agent has reported), or finish once `plan` runs out. It raises `plan`,
+    or that turn's entry, when it is an exception. Routing answers `route`, or raises it when it is an
+    exception. The appointment LLM really calls search_slots for the next 14 days, then offers `offer`:
+    the first 3 times found when it is None, these slot ids when it is a list, or raises it when it is
+    an exception.
     """
 
     TOOL_CALLS = [{"tool": "list_departments", "args": {}, "ok": True, "ms": 1, "result_ref": "6 found"}]
 
     def __init__(self) -> None:
         self.category = "ADMIN"
-        self.plan: CoordinatorPlan | Exception = CoordinatorPlan(
-            intent="BOOK", plan=["routing"], reason="The fake LLM says so."
-        )
+        self.intent = "BOOK"
+        self.plan: list[str | Exception] | Exception = ["routing"]
         self.route: RoutingVerdict | Exception = RoutingVerdict(
             department="cardiology", visit_type="NEW", confidence=0.9, reason="The fake LLM says so."
         )
         self.offer: list[int] | Exception | None = None
         self.sent: list[str] = []
+        self.reported: list[str] = []
 
     def safety(self, masked_text: str, settings: Settings) -> tuple[SafetyVerdict, dict]:
         self.sent.append(masked_text)
         return SafetyVerdict(category=self.category, reason="The fake LLM says so."), {"tokens_in": 10, "tokens_out": 5}
 
-    def coordinator(self, masked_text: str, settings: Settings) -> tuple[CoordinatorPlan, dict]:
+    def coordinator(self, masked_text: str, reported: str, settings: Settings) -> tuple[CoordinatorTurn, dict]:
         self.sent.append(masked_text)
+        self.reported.append(reported)
         if isinstance(self.plan, Exception):
             raise self.plan
-        return self.plan, {"tokens_in": 15, "tokens_out": 6}
+        turn = len(reported.splitlines())  # one line per agent that has reported
+        picked = self.plan[turn] if turn < len(self.plan) else "finish"
+        if isinstance(picked, Exception):
+            raise picked
+        return CoordinatorTurn(intent=self.intent, next_agent=picked, reason="The fake LLM says so."), {"tokens_in": 15, "tokens_out": 6}
 
     def routing(self, masked_text: str, tools: list, settings: Settings) -> tuple[RoutingVerdict, list, dict]:
         self.sent.append(masked_text)

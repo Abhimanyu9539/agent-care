@@ -19,10 +19,10 @@ class RequestState(TypedDict):
     # Set by the safety step: {"category", "rule_id", "reason", "source": "rules" | "llm"}.
     # category is EMERGENCY, CLINICAL_ADVICE or ADMIN, or UNCHECKED when the LLM could not answer.
     safety: NotRequired[dict]
-    # Set by the coordinator's first turn: {"result": "PLANNED" | "FAILED", "intent", "plan", "reason"}.
+    # Set by each coordinator turn that asks the LLM: {"result": "DECIDED" | "FAILED", "reason", ...}.
+    # When DECIDED: "intent" (the first turn's), and "picked" (the agent the LLM named; next_agent is what code let run).
     coordinator: NotRequired[dict]
-    # The agents still to run, in order, and the one the coordinator hands the request to next ("finish" at the end).
-    plan: NotRequired[list[str]]
+    # The agent the coordinator hands the request to next, after code checked the LLM's pick ("finish" at the end).
     next_agent: NotRequired[str]
     # Set by the routing step: {"result": "ROUTED" | "LOW_CONFIDENCE" | "FAILED", "reason", ...}.
     # When ROUTED: "department_id", "department_name", "visit_type", and "changed_to_new" when the patient

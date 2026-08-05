@@ -1,10 +1,9 @@
 """The coordinator: the hub that hands an ordinary request to the agents it needs, one at a time.
 
-On its first turn it asks the LLM for the patient's intent and a plan (which agents, in order).
-Every agent reports back here; on later turns plain code hands the request to the next agent in the
-plan, and finishes when none are left. The LLM is asked once, and each agent runs at most once,
-so the request can't loop. Code checks the LLM's plan (check_plan), and stops early when routing
-hands the request to a person.
+Every agent reports back here. Each time, the LLM reads what the agents have reported so far and picks
+the next agent, or says the request is done. Code checks each pick (check_turn): every request is routed
+first, each agent runs at most once, so the request can't loop, and an agent the intent doesn't need
+never runs. The coordinator stops early, without asking the LLM, when routing hands the request to a person.
 """
 
 import logging
@@ -12,7 +11,7 @@ import logging
 from langgraph.runtime import Runtime
 
 from app.agents.coordinator.prompt import PROMPT_VERSION, SYSTEM_PROMPT
-from app.agents.coordinator.schema import CoordinatorPlan
+from app.agents.coordinator.schema import CoordinatorTurn
 from app.config import Settings
 from app.graph.state import RequestState, WorkflowContext
 from app.llm.mask import mask
@@ -22,43 +21,31 @@ log = logging.getLogger(__name__)
 
 
 def coordinate(state: RequestState, runtime: Runtime[WorkflowContext]) -> dict:
-    """First turn: plan with the LLM. Later turns: follow the plan, then finish."""
-    if "coordinator" in state:
-        routing = state.get("routing")
-        if routing and routing["result"] != "ROUTED":
-            return next_agent([])  # a person routes it by hand, so the other agents have nothing to go on
-        return next_agent(state["plan"])
+    """Ask the LLM which agent handles the request next, then check its pick."""
+    routing = state.get("routing")
+    if routing and routing["result"] != "ROUTED":
+        return {"next_agent": "finish"}  # a person routes it by hand, so the other agents have nothing to go on
 
     settings = runtime.context.settings
     llm_meta = {"model": settings.llm_model, "prompt_version": PROMPT_VERSION}
     try:
-        answer, tokens = ask_llm(mask(state["request_text"], state["patient_name"]), settings)
+        answer, tokens = ask_llm(mask(state["request_text"], state["patient_name"]), progress(state), settings)
     except Exception as error:  # No API key, a timeout, OpenRouter down, or an answer that doesn't fit the form.
         log.exception("The coordinator LLM failed for run %s", state["run_id"])
         coordinator = {"result": "FAILED", "reason": "The coordinator could not run, so a person needs to handle this request."}
-        return {"coordinator": coordinator, "next_agent": "finish", "plan": [], "llm_meta": llm_meta | {"error": type(error).__name__}}
+        return {"coordinator": coordinator, "next_agent": "finish", "llm_meta": llm_meta | {"error": type(error).__name__}}
 
-    plan = check_plan(answer.intent, answer.plan)
-    coordinator = {"result": "PLANNED", "intent": answer.intent, "plan": plan, "reason": answer.reason}
-    return {"coordinator": coordinator, **next_agent(plan), "llm_meta": llm_meta | tokens}
-
-
-# The order the agents always run in: documents before booking, so the patient sees what's missing
-# while choosing a time.
-ORDER = ["routing", "documents", "appointment"]
-# The intents each agent is for. Routing is for every request.
-NEEDED_FOR = {"documents": {"BOOK", "DOCUMENTS_ONLY"}, "appointment": {"BOOK"}}
-
-
-def check_plan(intent: str, plan: list[str]) -> list[str]:
-    """Never trust the LLM blindly: routing always runs first, the agents run once each in a fixed order,
-    and an agent the intent doesn't need is dropped (only a booking needs free times, for now)."""
-    wanted = {"routing", *plan}
-    return [agent for agent in ORDER if agent in wanted and intent in NEEDED_FOR.get(agent, {intent})]
+    # The first turn's intent stands, so a later answer can't change which agents the request may use.
+    intent = state["coordinator"]["intent"] if "coordinator" in state else answer.intent
+    done = {agent for agent in AGENTS if agent in state}
+    coordinator = {"result": "DECIDED", "intent": intent, "picked": answer.next_agent, "reason": answer.reason}
+    return {"coordinator": coordinator, "next_agent": check_turn(intent, answer.next_agent, done), "llm_meta": llm_meta | tokens}
 
 
 # The agents the coordinator can hand a request to. Each saves its result in the state under its own name.
 AGENTS = ("routing", "documents", "appointment")
+# The intents each agent is for. Routing is for every request.
+NEEDED_FOR = {"documents": {"BOOK", "DOCUMENTS_ONLY"}, "appointment": {"BOOK"}}
 
 
 def check_turn(intent: str, picked: str, done: set[str]) -> str:
@@ -94,13 +81,10 @@ def progress(state: RequestState) -> str:
     return "\n".join(lines)
 
 
-def next_agent(plan: list[str]) -> dict:
-    """Hand the request to the next agent in the plan, or finish when none are left."""
-    if plan:
-        return {"next_agent": plan[0], "plan": plan[1:]}
-    return {"next_agent": "finish", "plan": []}
+def ask_llm(masked_text: str, reported: str, settings: Settings) -> tuple[CoordinatorTurn, dict]:
+    """The LLM's decision for this turn, and the tokens it used. Raises if it can't answer.
 
-
-def ask_llm(masked_text: str, settings: Settings) -> tuple[CoordinatorPlan, dict]:
-    """The LLM's plan for an already masked request, and the tokens it used. Raises if it can't answer."""
-    return ask_structured(settings, CoordinatorPlan, SYSTEM_PROMPT, masked_text)
+    `masked_text` is the already masked request; `reported` is what the agents have reported (see progress).
+    """
+    message = f"Patient request:\n{masked_text}\n\nWhat the agents have reported so far:\n{reported or 'nothing yet'}"
+    return ask_structured(settings, CoordinatorTurn, SYSTEM_PROMPT, message)

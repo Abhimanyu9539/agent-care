@@ -21,8 +21,8 @@ from langgraph.runtime import Runtime
 from pydantic import ValidationError
 from sqlalchemy import text
 
-from app.agents.coordinator.agent import check_plan, check_turn, progress
-from app.agents.coordinator.schema import CoordinatorPlan, CoordinatorTurn
+from app.agents.coordinator.agent import check_turn, coordinate, progress
+from app.agents.coordinator.schema import CoordinatorTurn
 from app.agents.routing.schema import RoutingVerdict
 from app.agents.safety.agent import safety_intake
 from app.graph.state import WorkflowContext
@@ -146,9 +146,9 @@ def test_the_llm_decides_when_no_rule_matches(app: FastAPI, fake_llm, category, 
 def test_the_llm_never_sees_personal_details(app: FastAPI, fake_llm) -> None:
     _submit(_sign_up(app), "I am Test Patient, call me on +91 98765 43210 or write to me at tp@mail.com")
 
-    # Once each for safety, the coordinator and routing: all masked.
+    # Once each for safety and routing, and the coordinator before and after routing: all masked.
     masked = "I am [NAME] [NAME], call me on [NUMBER] or write to me at [EMAIL]"
-    assert fake_llm.sent == [masked, masked, masked]
+    assert fake_llm.sent == [masked, masked, masked, masked]
 
 
 def test_without_an_api_key_the_request_goes_to_staff(app: FastAPI) -> None:
@@ -203,49 +203,24 @@ def test_staff_list_requests_with_how_each_was_decided(app: FastAPI, fake_llm) -
 
 
 def test_the_coordinator_hands_the_request_to_routing_and_finishes(app: FastAPI, fake_llm) -> None:
-    fake_llm.plan = CoordinatorPlan(intent="RESCHEDULE", plan=["routing", "routing"], reason="Move a visit.")
+    fake_llm.intent, fake_llm.plan = "RESCHEDULE", ["routing", "routing"]
 
     run = _submit(_sign_up(app), "Please move my cardiology visit to Friday")
 
     assert run["status"] == "COMPLETED"
     steps = _rows(app, "SELECT agent, node, output, llm_meta FROM workflow_steps WHERE run_id = :id ORDER BY seq", run["id"])
-    # The plan named routing twice, but each agent runs once.
+    # The LLM named routing twice, but each agent runs once.
     assert [step[:2] for step in steps] == [
         ("safety", "safety_intake"), ("coordinator", "coordinator"), ("routing", "route_request"), ("coordinator", "coordinator")
     ]
     first_turn, last_turn = steps[1], steps[3]
-    assert first_turn[2]["coordinator"] == {
-        "result": "PLANNED", "intent": "RESCHEDULE", "plan": ["routing"], "reason": "Move a visit."
-    }
-    assert first_turn[2]["next_agent"] == "routing" and first_turn[3]["prompt_version"] == "coordinator-v3"
-    # The last turn just follows the plan: no LLM call.
-    assert (last_turn[2], last_turn[3]) == ({"next_agent": "finish", "plan": []}, None)
+    decided = {"result": "DECIDED", "intent": "RESCHEDULE", "picked": "routing", "reason": "The fake LLM says so."}
+    assert first_turn[2] == {"coordinator": decided, "next_agent": "routing"}
+    # The last turn asks the LLM too, after seeing what routing reported; code turns its repeat pick into finish.
+    assert last_turn[2] == {"coordinator": decided, "next_agent": "finish"}
+    assert first_turn[3]["prompt_version"] == last_turn[3]["prompt_version"] == "coordinator-v4"
+    assert fake_llm.reported == ["", "routing: ROUTED to Cardiology, NEW visit"]
     assert _rows(app, "SELECT intent FROM workflow_runs WHERE id = :id", run["id"]) == [("RESCHEDULE",)]
-
-
-@pytest.mark.parametrize(
-    ("intent", "plan", "checked"),
-    [
-        ("BOOK", ["routing", "appointment"], ["routing", "appointment"]),
-        ("BOOK", ["appointment"], ["routing", "appointment"]),  # routing always comes first
-        ("BOOK", ["appointment", "routing", "appointment"], ["routing", "appointment"]),  # each agent once
-        ("STATUS", ["routing", "appointment"], ["routing"]),  # only a booking needs free times
-    ],
-)
-def test_code_checks_the_coordinators_plan(intent: str, plan: list[str], checked: list[str]) -> None:
-    assert check_plan(intent, plan) == checked
-
-
-@pytest.mark.parametrize(
-    ("intent", "plan", "checked"),
-    [
-        ("BOOK", ["routing", "appointment", "documents"], ["routing", "documents", "appointment"]),  # documents before booking
-        ("DOCUMENTS_ONLY", ["documents", "appointment"], ["routing", "documents"]),  # nothing to book
-        ("CANCEL", ["routing", "documents"], ["routing"]),  # a cancelled visit needs no documents
-    ],
-)
-def test_code_checks_where_the_documents_step_goes(intent: str, plan: list[str], checked: list[str]) -> None:
-    assert check_plan(intent, plan) == checked
 
 
 @pytest.mark.parametrize(
@@ -322,7 +297,7 @@ def test_the_coordinator_can_only_name_agents_that_exist() -> None:
 
 def test_the_documents_step_runs_after_routing(app: FastAPI, fake_llm) -> None:
     # Seed data: a new physiotherapy visit needs a referral, and a new test patient has none.
-    fake_llm.plan = CoordinatorPlan(intent="BOOK", plan=["routing", "documents"], reason="Book a visit.")
+    fake_llm.plan = ["routing", "documents"]
     fake_llm.route = RoutingVerdict(department="physiotherapy", visit_type="NEW", confidence=0.9, reason="Test.")
 
     run = _submit(_sign_up(app), "I'd like to book physiotherapy sessions")
@@ -336,7 +311,7 @@ def test_the_documents_step_runs_after_routing(app: FastAPI, fake_llm) -> None:
 
 
 def test_the_patient_sees_the_documents_still_needed(app: FastAPI, fake_llm) -> None:
-    fake_llm.plan = CoordinatorPlan(intent="BOOK", plan=["routing", "documents"], reason="Book a visit.")
+    fake_llm.plan = ["routing", "documents"]
     fake_llm.route = RoutingVerdict(department="physiotherapy", visit_type="NEW", confidence=0.9, reason="Test.")
 
     run = _submit(_sign_up(app), "I'd like to book physiotherapy sessions")
@@ -352,7 +327,7 @@ def test_without_the_documents_step_there_is_no_list(app: FastAPI, fake_llm) -> 
 
 def test_the_documents_list_stays_after_booking(app: FastAPI, fake_llm, bookable_department) -> None:
     code, slot_ids, _ = bookable_department
-    fake_llm.plan = CoordinatorPlan(intent="BOOK", plan=["routing", "documents", "appointment"], reason="Book a visit.")
+    fake_llm.plan = ["routing", "documents", "appointment"]
     fake_llm.route = RoutingVerdict(department=code, visit_type="NEW", confidence=0.9, reason="Test.")
     patient = _sign_up(app)
     run_id = patient.post("/api/patient/requests", json={"request_text": "I want a visit next week"}).json()["id"]
@@ -362,13 +337,6 @@ def test_the_documents_list_stays_after_booking(app: FastAPI, fake_llm, bookable
     run = patient.get(f"/api/patient/requests/{run_id}").json()
     assert run["appointment"] is not None
     assert run["missing_documents"] == []  # the test clinic needs nothing; the list is kept, not dropped
-
-
-def test_the_coordinator_can_only_plan_agents_that_exist() -> None:
-    with pytest.raises(ValidationError):
-        CoordinatorPlan(intent="BOOK", plan=["billing"], reason="No such agent.")
-    with pytest.raises(ValidationError):
-        CoordinatorPlan(intent="BOOK", plan=[], reason="Nothing to do.")
 
 
 def test_when_the_coordinator_llm_fails_the_request_goes_to_staff(app: FastAPI, fake_llm) -> None:
@@ -381,6 +349,34 @@ def test_when_the_coordinator_llm_fails_the_request_goes_to_staff(app: FastAPI, 
     assert cases == [("SYSTEM_FAILURE", "NORMAL")]
     steps = _rows(app, "SELECT node, outcome FROM workflow_steps WHERE run_id = :id ORDER BY seq", run["id"])
     assert steps == [("safety_intake", "OK"), ("coordinator", "FAILED")]  # routing never ran
+
+
+def _later_turn(routing: dict) -> dict:
+    """A coordinator turn after routing has reported, for a request the first turn understood as a booking."""
+    return {
+        "run_id": 1, "request_text": "Book a visit", "patient_id": 1, "patient_name": "Test Patient",
+        "coordinator": {"result": "DECIDED", "intent": "BOOK", "picked": "routing", "reason": "Test."},
+        "routing": routing,
+    }
+
+
+def test_the_first_turns_intent_is_kept(app: FastAPI, fake_llm) -> None:
+    fake_llm.intent, fake_llm.plan = "STATUS", ["routing", "appointment"]  # the LLM changes its mind later
+    state = _later_turn({"result": "ROUTED", "department_name": "Cardiology", "visit_type": "NEW"})
+
+    update = coordinate(state, Runtime(context=WorkflowContext(settings=app.state.settings, db=None)))
+
+    assert update["coordinator"]["intent"] == "BOOK"
+    assert update["next_agent"] == "appointment"  # allowed for BOOK; STATUS would have finished
+
+
+def test_when_routing_hands_the_request_to_staff_the_coordinator_finishes_without_the_llm(app: FastAPI, fake_llm) -> None:
+    state = _later_turn({"result": "LOW_CONFIDENCE"})
+
+    update = coordinate(state, Runtime(context=WorkflowContext(settings=app.state.settings, db=None)))
+
+    assert update == {"next_agent": "finish"}
+    assert fake_llm.sent == []
 
 
 # Routing
@@ -493,7 +489,7 @@ def bookable_department(app: FastAPI) -> tuple[str, list[int], date]:
 
 def _book_in(fake_llm, department_code: str) -> None:
     """Make the fake LLMs plan a booking and route it to this department."""
-    fake_llm.plan = CoordinatorPlan(intent="BOOK", plan=["routing", "appointment"], reason="Book a visit.")
+    fake_llm.plan = ["routing", "appointment"]
     fake_llm.route = RoutingVerdict(department=department_code, visit_type="NEW", confidence=0.9, reason="Test.")
 
 
@@ -553,7 +549,7 @@ def test_a_time_taken_since_it_was_offered_is_no_longer_shown(app: FastAPI, fake
     _book_in(fake_llm, code)
     patient = _sign_up(app)
     run_id = _submit(patient, "I want a visit next week")["id"]
-    fake_llm.plan = CoordinatorPlan(intent="STATUS", plan=["routing"], reason="Just a question.")
+    fake_llm.intent, fake_llm.plan = "STATUS", ["routing"]
     someone_else = _submit(_sign_up(app), "Where is my letter?")["id"]  # holds nothing itself
     with app.state.engine.begin() as connection:
         # 09:00 was offered to someone else after this hold ran out, but theirs ran out too: free again.
@@ -617,6 +613,23 @@ def test_when_the_appointment_llm_fails_the_request_goes_to_staff(app: FastAPI, 
     assert _held(app, run["id"]) == []
     [(outcome,)] = _rows(app, "SELECT outcome FROM workflow_steps WHERE run_id = :id AND node = 'offer_slots'", run["id"])
     assert outcome == "FAILED"
+
+
+def test_when_the_coordinator_llm_fails_after_times_were_found_none_are_held(
+    app: FastAPI, fake_llm, bookable_department
+) -> None:
+    code, _, _ = bookable_department
+    _book_in(fake_llm, code)
+    fake_llm.plan = ["routing", "appointment", TimeoutError()]
+
+    run = _submit(_sign_up(app), "I want a visit next week")
+
+    assert run["status"] == "ESCALATED"
+    cases = _rows(app, "SELECT type, priority FROM escalations WHERE workflow_run_id = :id", run["id"])
+    assert cases == [("SYSTEM_FAILURE", "NORMAL")]
+    assert _held(app, run["id"]) == []
+    steps = _rows(app, "SELECT node, outcome FROM workflow_steps WHERE run_id = :id ORDER BY seq", run["id"])
+    assert steps[-2:] == [("offer_slots", "OK"), ("coordinator", "FAILED")]
 
 
 def test_no_times_are_looked_for_when_routing_is_unsure(app: FastAPI, fake_llm, bookable_department) -> None:
@@ -708,7 +721,7 @@ def test_a_time_taken_since_cannot_be_booked(app: FastAPI, fake_llm, bookable_de
     _book_in(fake_llm, code)
     patient = _sign_up(app)
     run_id = _submit(patient, "I want a visit next week")["id"]
-    fake_llm.plan = CoordinatorPlan(intent="STATUS", plan=["routing"], reason="Just a question.")
+    fake_llm.intent, fake_llm.plan = "STATUS", ["routing"]
     someone_else = _submit(_sign_up(app), "Where is my letter?")["id"]  # holds nothing itself
     with app.state.engine.begin() as connection:
         # This hold ran out, and 10:00 has been offered to someone else since.
