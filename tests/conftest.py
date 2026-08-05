@@ -118,7 +118,7 @@ class FakeLLM:
         self.sent.append(masked_text)
         return SafetyVerdict(category=self.category, reason="The fake LLM says so."), {"tokens_in": 10, "tokens_out": 5}
 
-    def coordinator(self, masked_text: str, reported: str, settings: Settings) -> tuple[CoordinatorTurn, dict]:
+    def coordinator(self, masked_text: str, reported: str, first_intent: str | None, settings: Settings) -> tuple[CoordinatorTurn, dict]:
         self.sent.append(masked_text)
         self.reported.append(reported)
         if isinstance(self.plan, Exception):

@@ -28,15 +28,16 @@ def coordinate(state: RequestState, runtime: Runtime[WorkflowContext]) -> dict:
 
     settings = runtime.context.settings
     llm_meta = {"model": settings.llm_model, "prompt_version": PROMPT_VERSION}
+    # The first turn's intent stands, so a later answer can't change which agents the request may use.
+    first_intent = state["coordinator"]["intent"] if "coordinator" in state else None
     try:
-        answer, tokens = ask_llm(mask(state["request_text"], state["patient_name"]), progress(state), settings)
+        answer, tokens = ask_llm(mask(state["request_text"], state["patient_name"]), progress(state), first_intent, settings)
     except Exception as error:  # No API key, a timeout, OpenRouter down, or an answer that doesn't fit the form.
         log.exception("The coordinator LLM failed for run %s", state["run_id"])
         coordinator = {"result": "FAILED", "reason": "The coordinator could not run, so a person needs to handle this request."}
         return {"coordinator": coordinator, "next_agent": "finish", "llm_meta": llm_meta | {"error": type(error).__name__}}
 
-    # The first turn's intent stands, so a later answer can't change which agents the request may use.
-    intent = state["coordinator"]["intent"] if "coordinator" in state else answer.intent
+    intent = first_intent or answer.intent
     done = {agent for agent in AGENTS if agent in state}
     coordinator = {"result": "DECIDED", "intent": intent, "picked": answer.next_agent, "reason": answer.reason}
     return {"coordinator": coordinator, "next_agent": check_turn(intent, answer.next_agent, done), "llm_meta": llm_meta | tokens}
@@ -81,10 +82,13 @@ def progress(state: RequestState) -> str:
     return "\n".join(lines)
 
 
-def ask_llm(masked_text: str, reported: str, settings: Settings) -> tuple[CoordinatorTurn, dict]:
+def ask_llm(masked_text: str, reported: str, first_intent: str | None, settings: Settings) -> tuple[CoordinatorTurn, dict]:
     """The LLM's decision for this turn, and the tokens it used. Raises if it can't answer.
 
-    `masked_text` is the already masked request; `reported` is what the agents have reported (see progress).
+    `masked_text` is the already masked request; `reported` is what the agents have reported (see progress);
+    `first_intent` is the intent the first turn decided, or None on the first turn.
     """
     message = f"Patient request:\n{masked_text}\n\nWhat the agents have reported so far:\n{reported or 'nothing yet'}"
+    if first_intent:
+        message += f"\n\nIntent decided on the first turn: {first_intent}"
     return ask_structured(settings, CoordinatorTurn, SYSTEM_PROMPT, message)

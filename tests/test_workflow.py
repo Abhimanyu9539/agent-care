@@ -218,7 +218,7 @@ def test_the_coordinator_hands_the_request_to_routing_and_finishes(app: FastAPI,
     assert first_turn[2] == {"coordinator": decided, "next_agent": "routing"}
     # The last turn asks the LLM too, after seeing what routing reported; code turns its repeat pick into finish.
     assert last_turn[2] == {"coordinator": decided, "next_agent": "finish"}
-    assert first_turn[3]["prompt_version"] == last_turn[3]["prompt_version"] == "coordinator-v4"
+    assert first_turn[3]["prompt_version"] == last_turn[3]["prompt_version"] == "coordinator-v5"
     assert fake_llm.reported == ["", "routing: ROUTED to Cardiology, NEW visit"]
     assert _rows(app, "SELECT intent FROM workflow_runs WHERE id = :id", run["id"]) == [("RESCHEDULE",)]
 
@@ -368,6 +368,28 @@ def test_the_first_turns_intent_is_kept(app: FastAPI, fake_llm) -> None:
 
     assert update["coordinator"]["intent"] == "BOOK"
     assert update["next_agent"] == "appointment"  # allowed for BOOK; STATUS would have finished
+
+
+def test_on_later_turns_the_llm_is_told_the_first_turns_intent(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+    messages = []
+
+    def ask_structured(settings, schema, system_prompt, text):
+        messages.append(text)
+        return CoordinatorTurn(intent="BOOK", next_agent="finish", reason="Test."), {"tokens_in": 1, "tokens_out": 1}
+
+    monkeypatch.setattr("app.agents.coordinator.agent.ask_structured", ask_structured)
+    runtime = Runtime(context=WorkflowContext(settings=app.state.settings, db=None))
+    first_turn = {"run_id": 1, "request_text": "Book a visit", "patient_id": 1, "patient_name": "Test Patient"}
+
+    coordinate(first_turn, runtime)
+    coordinate(_later_turn({"result": "ROUTED", "department_name": "Cardiology", "visit_type": "NEW"}), runtime)
+
+    # So a later turn can't read a booking as something else and finish before its times are found.
+    assert messages == [
+        "Patient request:\nBook a visit\n\nWhat the agents have reported so far:\nnothing yet",
+        "Patient request:\nBook a visit\n\nWhat the agents have reported so far:\nrouting: ROUTED to Cardiology, NEW visit"
+        "\n\nIntent decided on the first turn: BOOK",
+    ]
 
 
 def test_when_routing_hands_the_request_to_staff_the_coordinator_finishes_without_the_llm(app: FastAPI, fake_llm) -> None:
