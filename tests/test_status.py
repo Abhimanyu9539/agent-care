@@ -190,6 +190,18 @@ def test_the_page_reads_only_her_own_visits_and_requests_in_the_order_given(app:
         assert [r["id"] for r in list_requests_by_ids(db, user_id, [their_request, my_request])] == [my_request]
 
 
+def test_the_page_reads_whether_each_request_is_still_open(app: FastAPI) -> None:
+    _, user_id, patient_id = _patient(app)
+    doctor = _doctor(app)
+    started = _slot(app, doctor, TODAY - timedelta(days=1))  # free, but already started
+    free = _slot(app, doctor, TODAY + timedelta(days=3))
+    gone = _request(app, user_id, patient_id, "WAITING_PATIENT_INPUT", {"offered_slot_ids": [started]})
+    waiting = _request(app, user_id, patient_id, "WAITING_PATIENT_INPUT", {"offered_slot_ids": [free]})
+    with app.state.session_factory() as db:
+        requests = list_requests_by_ids(db, user_id, [gone, waiting])
+    assert [(r["id"], r["still_open"]) for r in requests] == [(gone, False), (waiting, True)]
+
+
 # The status agent
 
 

@@ -56,7 +56,7 @@ def show(run_id: int, request: Request, user: User, db: Db) -> dict:
     `documents` are the files sent with it (id, filename, status, created_at), oldest first.
     `status_answer` is what an answered status question found, as it is now: `nothing_matched`, `visits`
     (id, starts_at in hospital time, department, visit_type, doctor, status) and `requests` (id, intent,
-    department, status, created_at). None for any other request.
+    department, status, created_at, still_open). None for any other request.
 
     Another patient's request gets the same 404 as a missing one, so the API never reveals which ids exist.
     """

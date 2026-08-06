@@ -117,6 +117,12 @@ function askedFor(request) {
   return request.department ? `${request.department} ${what}` : what[0].toUpperCase() + what.slice(1);
 }
 
+// Where a request stands now. A waiting request whose times have all gone reads as its own page does.
+function requestStatus(request) {
+  if (request.status === "WAITING_PATIENT_INPUT" && !request.still_open) return "Those times have gone";
+  return REQUEST_STATUS[request.status] ?? request.status;
+}
+
 // The visits and requests a status question found, each group hidden when empty.
 function StatusFound({ answer }) {
   return (
@@ -147,7 +153,7 @@ function StatusFound({ answer }) {
                   WR-{request.id}
                 </Link>{" "}
                 {askedFor(request)}{" "}
-                <span className="muted">· {REQUEST_STATUS[request.status] ?? request.status}</span>
+                <span className="muted">· {requestStatus(request)}</span>
               </li>
             ))}
           </ul>

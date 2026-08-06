@@ -73,10 +73,11 @@ def list_visits_by_ids(db: Session, user_id: int, visit_ids: list[int], time_zon
 
 
 def list_requests_by_ids(db: Session, user_id: int, request_ids: list[int]) -> list[RowMapping]:
-    """These requests, as they are now, in the order given. Another patient's are left out."""
+    """These requests, as they are now, in the order given, each with whether it is still open (`still_open`,
+    the same rule as the candidates). Another patient's are left out."""
     rows = db.execute(
         text(
-            "SELECT r.id, r.intent, dep.name AS department, r.status, r.created_at "
+            f"SELECT r.id, r.intent, dep.name AS department, r.status, r.created_at, {STILL_OPEN} AS still_open "
             "FROM workflow_runs r "
             "JOIN patient_profiles p ON p.id = r.patient_id "
             "LEFT JOIN departments dep ON dep.id = r.department_id "
