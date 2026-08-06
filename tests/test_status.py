@@ -283,6 +283,7 @@ def test_a_status_question_that_matches_nothing_opens_no_case(app: FastAPI, fake
     assert run["status"] == "COMPLETED"
     [(snapshot,)] = _rows(app, "SELECT snapshot FROM workflow_runs WHERE id = :id", run["id"])
     assert (snapshot["status_visit_ids"], snapshot["nothing_matched"]) == ([visit], True)
+    assert snapshot["status_request_ids"] == []  # the question itself is never one of its own answers
     assert _rows(app, "SELECT id FROM escalations WHERE workflow_run_id = :id", run["id"]) == []
 
 

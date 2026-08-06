@@ -93,7 +93,7 @@ def client(app: FastAPI) -> TestClient:
 
 
 class FakeLLM:
-    """Stands in for the safety, coordinator, routing and appointment LLMs, and remembers every text it was sent.
+    """Stands in for the safety, coordinator, routing, appointment and status LLMs, and remembers every text it was sent.
 
     Safety answers `category`. The coordinator answers `intent`, and on each turn the agent at that turn's
     place in `plan` (turn 0 before any agent has reported), or finish once `plan` runs out. It raises `plan`,
