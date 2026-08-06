@@ -29,6 +29,8 @@ from app.agents.routing import agent as routing_agent  # noqa: E402
 from app.agents.routing.schema import RoutingVerdict  # noqa: E402
 from app.agents.safety import agent as safety_agent  # noqa: E402
 from app.agents.safety.schema import SafetyVerdict  # noqa: E402
+from app.agents.status import agent as status_agent  # noqa: E402
+from app.agents.status.schema import StatusMatches  # noqa: E402
 from app.config import Settings  # noqa: E402
 from app.main import create_app  # noqa: E402
 
@@ -98,7 +100,8 @@ class FakeLLM:
     or that turn's entry, when it is an exception. Routing answers `route`, or raises it when it is an
     exception. The appointment LLM really calls search_slots for the next 14 days, then offers `offer`:
     the first 3 times found when it is None, these slot ids when it is a list, or raises it when it is
-    an exception.
+    an exception. The status LLM answers `matches`, picks nothing when it is None, or raises it when it is
+    an exception; it remembers the lines it was sent in `candidates`.
     """
 
     TOOL_CALLS = [{"tool": "list_departments", "args": {}, "ok": True, "ms": 1, "result_ref": "6 found"}]
@@ -111,8 +114,10 @@ class FakeLLM:
             department="cardiology", visit_type="NEW", confidence=0.9, reason="The fake LLM says so."
         )
         self.offer: list[int] | Exception | None = None
+        self.matches: StatusMatches | Exception | None = None
         self.sent: list[str] = []
         self.reported: list[str] = []
+        self.candidates: list[str] = []
 
     def safety(self, masked_text: str, settings: Settings) -> tuple[SafetyVerdict, dict]:
         self.sent.append(masked_text)
@@ -147,6 +152,14 @@ class FakeLLM:
         tool_calls = [{"tool": "search_slots", "args": args, "ok": True, "ms": 1, "result_ref": f"{len(found)} found"}]
         return offer, tool_calls, {"tokens_in": 30, "tokens_out": 9}
 
+    def status(self, masked_text: str, candidates: str, today: date, settings: Settings) -> tuple[StatusMatches, dict]:
+        self.sent.append(masked_text)
+        self.candidates.append(candidates)
+        if isinstance(self.matches, Exception):
+            raise self.matches
+        matches = self.matches or StatusMatches(visit_ids=[], request_ids=[], reason="The fake LLM says so.")
+        return matches, {"tokens_in": 25, "tokens_out": 7}
+
 
 @pytest.fixture
 def fake_llm(monkeypatch: pytest.MonkeyPatch) -> FakeLLM:
@@ -156,4 +169,5 @@ def fake_llm(monkeypatch: pytest.MonkeyPatch) -> FakeLLM:
     monkeypatch.setattr(coordinator_agent, "ask_llm", fake.coordinator)
     monkeypatch.setattr(routing_agent, "ask_llm", fake.routing)
     monkeypatch.setattr(appointment_agent, "ask_llm", fake.appointment)
+    monkeypatch.setattr(status_agent, "ask_llm", fake.status)
     return fake
