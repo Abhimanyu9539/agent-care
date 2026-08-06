@@ -24,6 +24,25 @@ const DECLINED = [
 
 const VISIT = { NEW: "a new visit", FOLLOW_UP: "a follow-up visit" };
 
+// The words for what a status question found: each visit's type and status, what each request asked
+// for, and where it stands.
+const VISIT_TYPE = { NEW: "New visit", FOLLOW_UP: "Follow-up" };
+const VISIT_STATUS = {
+  CONFIRMED: "Confirmed", CANCELLED: "Cancelled", RESCHEDULED: "Moved", COMPLETED: "Completed", NO_SHOW: "Missed",
+};
+const ASKED_FOR = {
+  BOOK: "booking", RESCHEDULE: "change of time", CANCEL: "cancellation", DOCUMENTS_ONLY: "documents", STATUS: "question",
+};
+const REQUEST_STATUS = {
+  RUNNING: "We're working on it",
+  WAITING_PATIENT_INPUT: "Waiting for you to pick a time",
+  WAITING_APPROVAL: "With the hospital team",
+  ESCALATED: "With the hospital team",
+  FAILED: "Something went wrong, our team will try again",
+  COMPLETED: "Done",
+  CANCELLED: "Cancelled",
+};
+
 // What each document type is called on screen.
 const DOCUMENT_NAMES = {
   ECG: "ECG", BLOOD_TEST: "Blood test", LIPID_PROFILE: "Lipid profile", IMAGING: "X-ray or scan",
@@ -78,11 +97,71 @@ function timesStep(run) {
   return ["Choose a time", `These ${run.department} times are free. ${holding}`];
 }
 
+// What a status question found, once answered; otherwise null.
+function statusStep(run) {
+  const answer = run.status_answer;
+  if (!answer) return null;
+  if (!answer.nothing_matched) return ["What we found", "These match your question."];
+  if (answer.visits.length === 0 && answer.requests.length === 0) {
+    return ["What we found", "You have no upcoming visits or open requests."];
+  }
+  return [
+    "What we found",
+    "We couldn't find a visit or request that matches your question. Here's everything coming up.",
+  ];
+}
+
+// "Cardiology booking", or "Booking" before a department was chosen.
+function askedFor(request) {
+  const what = ASKED_FOR[request.intent] ?? "request";
+  return request.department ? `${request.department} ${what}` : what[0].toUpperCase() + what.slice(1);
+}
+
+// The visits and requests a status question found, each group hidden when empty.
+function StatusFound({ answer }) {
+  return (
+    <div className="stack">
+      {answer.visits.length > 0 && (
+        <div>
+          <h3>Your visits</h3>
+          <ul>
+            {answer.visits.map((visit) => (
+              <li key={visit.id}>
+                <strong>
+                  {slotDay(visit.starts_at)}, {slotTime(visit.starts_at)}
+                </strong>{" "}
+                · {visit.department} · {VISIT_TYPE[visit.visit_type]} · {visit.doctor}{" "}
+                <span className="muted">· {VISIT_STATUS[visit.status] ?? visit.status}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {answer.requests.length > 0 && (
+        <div>
+          <h3>Your requests</h3>
+          <ul>
+            {answer.requests.map((request) => (
+              <li key={request.id}>
+                <Link to={`/patient/requests/${request.id}`} className="mono">
+                  WR-{request.id}
+                </Link>{" "}
+                {askedFor(request)}{" "}
+                <span className="muted">· {REQUEST_STATUS[request.status] ?? request.status}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // The title and text of the step the request is at now.
 function nextStep(run) {
   if (run.stuck) return ["Taking longer than usual", "Something held up your request. Our team will look at it."];
   if (run.safety === "CLINICAL_ADVICE") return DECLINED;
-  return timesStep(run) ?? sentTo(run) ?? NEXT_STEP[run.status] ?? [run.status, ""];
+  return statusStep(run) ?? timesStep(run) ?? sentTo(run) ?? NEXT_STEP[run.status] ?? [run.status, ""];
 }
 
 // "10:38" for today, "14 Nov 10:38" for an earlier day, in the browser's time zone.
@@ -269,6 +348,7 @@ export default function PatientRequest() {
                 </span>
               </div>
             )}
+            {run.status_answer && <StatusFound answer={run.status_answer} />}
           </div>
         </li>
       </ol>
