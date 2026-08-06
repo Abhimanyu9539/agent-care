@@ -218,6 +218,10 @@ textarea { min-height: 8rem; resize: vertical; line-height: 1.6; }
 /* The times offered to the patient, to pick one: day, time (a saved record, so monospace) and doctor */
 .choose { margin-top: .875rem; }
 .choose .btn { align-self: flex-start; }
+
+/* What a status question found: visits and requests in quiet groups under the step text */
+.found { margin-top: .875rem; }
+.found h3 { color: var(--muted); font-size: var(--text-sm); }
 .slots { display: flex; flex-direction: column; gap: .5rem; }
 .slot { display: flex; flex-direction: row; flex-wrap: wrap; align-items: baseline; gap: .25rem 1rem; padding: .75rem 1rem;
         border: 1px solid var(--line); border-radius: 12px; background: var(--surface); color: var(--ink);

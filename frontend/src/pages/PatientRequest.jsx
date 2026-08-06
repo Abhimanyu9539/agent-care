@@ -107,7 +107,7 @@ function statusStep(run) {
   }
   return [
     "What we found",
-    "We couldn't find a visit or request that matches your question. Here's everything coming up.",
+    "We couldn't find a visit or request that matches your question. Here's what's coming up.",
   ];
 }
 
@@ -126,7 +126,7 @@ function requestStatus(request) {
 // The visits and requests a status question found, each group hidden when empty.
 function StatusFound({ answer }) {
   return (
-    <div className="stack">
+    <div className="stack found">
       {answer.visits.length > 0 && (
         <div>
           <h3>Your visits</h3>
@@ -178,9 +178,14 @@ function savedAt(iso) {
   return `${date.toLocaleDateString("en-GB", { day: "2-digit", month: "short" })} ${time}`;
 }
 
-// One request and its status.
-export default function PatientRequest() {
+// One request and its status. Keyed by the request's id, so opening another request starts afresh:
+// nothing picked, sent or failed on one request shows on the next.
+export default function PatientRequestPage() {
   const { id } = useParams();
+  return <PatientRequest key={id} id={id} />;
+}
+
+function PatientRequest({ id }) {
   const [run, setRun] = useState(null);
   const [error, setError] = useState("");
   const [chosen, setChosen] = useState(null); // the slot id the patient picked
