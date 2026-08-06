@@ -44,6 +44,8 @@ def get_request(db: Session, run_id: int, user_id: int) -> RowMapping | None:
     `no_slots` when no free time was found.
     `missing_documents`: the documents the visit still needs ({"document_type", "max_age_days"}), or None
     when the plan didn't check them.
+    For an answered status question: `status_visit_ids` and `status_request_ids` (what to show), and
+    `nothing_matched` when the question matched none of them. All three are None otherwise.
     """
     return db.execute(
         text(
@@ -54,7 +56,10 @@ def get_request(db: Session, run_id: int, user_id: int) -> RowMapping | None:
             "       r.snapshot->>'asked_from' AS asked_from, r.snapshot->>'asked_to' AS asked_to, "
             "       (r.snapshot->>'exact_match')::boolean AS exact_match, "
             "       (r.snapshot->>'no_slots')::boolean AS no_slots, "
-            "       r.snapshot->'missing_documents' AS missing_documents "
+            "       r.snapshot->'missing_documents' AS missing_documents, "
+            "       r.snapshot->'status_visit_ids' AS status_visit_ids, "
+            "       r.snapshot->'status_request_ids' AS status_request_ids, "
+            "       (r.snapshot->>'nothing_matched')::boolean AS nothing_matched "
             "FROM workflow_runs r JOIN patient_profiles p ON p.id = r.patient_id "
             "WHERE r.id = :run_id AND p.user_id = :user_id"
         ),

@@ -13,6 +13,7 @@ from app.graph.runner import run_request
 from app.services.appointment import book_offered_slot, get_booking, list_offered_slots, list_patient_appointments
 from app.services.document import FileTooLarge, UnsupportedFileType, check_file, list_request_documents, save_upload
 from app.services.patient import create_request, get_request
+from app.services.status import list_requests_by_ids, list_visits_by_ids
 
 patient_user = require_role("PATIENT")
 
@@ -53,6 +54,9 @@ def show(run_id: int, request: Request, user: User, db: Db) -> dict:
     the patient can still pick, best first, while the request waits for them. Empty otherwise.
     `appointment` is the booking it made (id, starts_at, doctor, department, created_at), or None.
     `documents` are the files sent with it (id, filename, status, created_at), oldest first.
+    `status_answer` is what an answered status question found, as it is now: `nothing_matched`, `visits`
+    (id, starts_at in hospital time, department, visit_type, doctor, status) and `requests` (id, intent,
+    department, status, created_at). None for any other request.
 
     Another patient's request gets the same 404 as a missing one, so the API never reveals which ids exist.
     """
@@ -62,14 +66,24 @@ def show(run_id: int, request: Request, user: User, db: Db) -> dict:
     time_zone = request.app.state.settings.hospital_tz
     shown = dict(run)
     slot_ids = shown.pop("offered_slot_ids") or []
+    visit_ids, request_ids = shown.pop("status_visit_ids"), shown.pop("status_request_ids")
+    nothing_matched = shown.pop("nothing_matched")
     offered = []
     if run["status"] == "WAITING_PATIENT_INPUT":
         offered = list_offered_slots(db, run_id, slot_ids, time_zone)
     booking = get_booking(db, run_id, time_zone)
+    status_answer = None
+    if visit_ids is not None:  # read fresh, and only this patient's own
+        status_answer = {
+            "nothing_matched": nothing_matched,
+            "visits": [dict(visit) for visit in list_visits_by_ids(db, user["id"], visit_ids, time_zone)],
+            "requests": [dict(found) for found in list_requests_by_ids(db, user["id"], request_ids)],
+        }
     return shown | {
         "offered_slots": [dict(slot) for slot in offered],
         "appointment": dict(booking) if booking else None,
         "documents": list_request_documents(db, run_id),
+        "status_answer": status_answer,
     }
 
 

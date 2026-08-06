@@ -296,3 +296,59 @@ def test_when_the_status_agent_fails_the_question_goes_to_staff(app: FastAPI, fa
     assert run["status"] == "ESCALATED"
     assert _rows(app, "SELECT type, priority FROM escalations WHERE workflow_run_id = :id", run["id"]) == [("SYSTEM_FAILURE", "NORMAL")]
     assert _rows(app, "SELECT outcome FROM workflow_steps WHERE run_id = :id AND node = 'check_status'", run["id"]) == [("FAILED",)]
+
+
+# What the patient sees
+
+
+def test_the_patient_sees_what_matched(app: FastAPI, fake_llm) -> None:
+    client, user_id, patient_id = _patient(app)
+    visit = _visit(app, patient_id, _doctor(app), TODAY + timedelta(days=2))
+    failed = _request(app, user_id, patient_id, "FAILED")
+    fake_llm.intent, fake_llm.plan = "STATUS", ["status"]
+    fake_llm.matches = StatusMatches(visit_ids=[visit], request_ids=[failed], reason="Test.")
+
+    answer = _submit(client, "Where are things with my visit?")["status_answer"]
+
+    assert answer["nothing_matched"] is False
+    assert answer["visits"] == [{"id": visit, "starts_at": f"{TODAY + timedelta(days=2)}T09:00:00", "department": "Test Clinic",
+                                 "visit_type": "NEW", "doctor": "Dr. Test", "status": "CONFIRMED"}]
+    assert [(r["id"], r["intent"], r["department"], r["status"]) for r in answer["requests"]] == [(failed, "BOOK", None, "FAILED")]
+
+
+def test_a_visit_cancelled_since_shows_as_cancelled(app: FastAPI, fake_llm) -> None:
+    client, _, patient_id = _patient(app)
+    visit = _visit(app, patient_id, _doctor(app), TODAY + timedelta(days=2))
+    fake_llm.intent, fake_llm.plan = "STATUS", ["status"]
+    fake_llm.matches = StatusMatches(visit_ids=[visit], request_ids=[], reason="Test.")
+    run_id = _submit(client, "Is my visit confirmed?")["id"]
+    with app.state.engine.begin() as connection:
+        connection.execute(text("UPDATE appointments SET status = 'CANCELLED' WHERE id = :id"), {"id": visit})
+
+    answer = client.get(f"/api/patient/requests/{run_id}").json()["status_answer"]
+
+    assert [(v["id"], v["status"]) for v in answer["visits"]] == [(visit, "CANCELLED")]
+
+
+def test_the_page_never_shows_another_patients_visit(app: FastAPI, fake_llm) -> None:
+    client, _, patient_id = _patient(app)
+    _, _, other_patient = _patient(app)
+    doctor = _doctor(app)
+    mine = _visit(app, patient_id, doctor, TODAY + timedelta(days=2))
+    theirs = _visit(app, other_patient, doctor, TODAY + timedelta(days=2), at="10:00")
+    fake_llm.intent, fake_llm.plan = "STATUS", ["status"]
+    run_id = _submit(client, "What is coming up?")["id"]
+    with app.state.engine.begin() as connection:  # as if the saved ids were tampered with
+        connection.execute(
+            text("UPDATE workflow_runs SET snapshot = jsonb_set(snapshot, '{status_visit_ids}', CAST(:ids AS jsonb)) WHERE id = :id"),
+            {"id": run_id, "ids": json.dumps([theirs, mine])},
+        )
+
+    answer = client.get(f"/api/patient/requests/{run_id}").json()["status_answer"]
+
+    assert [v["id"] for v in answer["visits"]] == [mine]
+
+
+def test_other_requests_have_no_status_answer(app: FastAPI, fake_llm) -> None:
+    client, _, _ = _patient(app)
+    assert _submit(client, "I'd like a cardiology visit")["status_answer"] is None  # the fake routes it as a booking
