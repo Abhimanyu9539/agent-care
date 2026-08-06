@@ -18,6 +18,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.agents.status.agent import candidate_lines, check_matches, check_status
+from app.agents.status.prompt import build_prompt
 from app.agents.status.schema import StatusMatches
 from app.graph.state import WorkflowContext
 from app.services.status import list_open_requests, list_requests_by_ids, list_upcoming_visits, list_visits_by_ids
@@ -206,6 +207,10 @@ def test_the_status_llm_sees_visits_and_requests_as_codes_only() -> None:
     )
 
 
+def test_the_status_llm_is_told_how_the_lists_are_ordered() -> None:
+    assert "Visits are listed soonest first, and requests newest first." in build_prompt(date(2026, 12, 13))
+
+
 @pytest.mark.parametrize(
     ("visit_ids", "request_ids", "expected"),
     [
@@ -228,7 +233,7 @@ def test_the_status_agent_reports_what_matched(app: FastAPI, fake_llm) -> None:
     with app.state.session_factory() as db:
         update = check_status(_state(patient_id), _runtime(app, db))
     assert update["status"] == {"result": "FOUND", "visit_ids": [visit], "request_ids": [], "reason": "Test."}
-    assert update["llm_meta"]["prompt_version"] == "status-v1"
+    assert update["llm_meta"]["prompt_version"] == "status-v2"
     assert fake_llm.candidates[0].startswith(f"visit {visit}: ")
 
 
