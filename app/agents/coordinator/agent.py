@@ -1,9 +1,10 @@
 """The coordinator: the hub that hands an ordinary request to the agents it needs, one at a time.
 
 Every agent reports back here. Each time, the LLM reads what the agents have reported so far and picks
-the next agent, or says the request is done. Code checks each pick (check_turn): every request is routed
-first, each agent runs at most once, so the request can't loop, and an agent the intent doesn't need
-never runs. The coordinator stops early, without asking the LLM, when routing hands the request to a person.
+the next agent, or says the request is done. Code checks each pick (check_turn): a status question goes
+to the status agent first and every other request is routed first, each agent runs at most once, so the
+request can't loop, and an agent the intent doesn't need never runs. The coordinator stops early, without
+asking the LLM, when routing hands the request to a person.
 """
 
 import logging
@@ -44,19 +45,25 @@ def coordinate(state: RequestState, runtime: Runtime[WorkflowContext]) -> dict:
 
 
 # The agents the coordinator can hand a request to. Each saves its result in the state under its own name.
-AGENTS = ("routing", "documents", "appointment")
-# The intents each agent is for. Routing is for every request.
-NEEDED_FOR = {"documents": {"BOOK", "DOCUMENTS_ONLY"}, "appointment": {"BOOK"}}
+AGENTS = ("routing", "documents", "appointment", "status")
+# The intents each agent is for.
+NEEDED_FOR = {
+    "routing": {"BOOK", "RESCHEDULE", "CANCEL", "DOCUMENTS_ONLY"},
+    "documents": {"BOOK", "DOCUMENTS_ONLY"},
+    "appointment": {"BOOK"},
+    "status": {"STATUS"},
+}
 
 
 def check_turn(intent: str, picked: str, done: set[str]) -> str:
     """The agent that really runs next, given the one the LLM picked and the agents that already ran.
 
-    Every request is routed first. After that, finishing, an agent that already ran, or one the intent
-    doesn't need all end the request.
+    A status question goes to the status agent first, and every other request is routed first. After that,
+    finishing, an agent that already ran, or one the intent doesn't need all end the request.
     """
-    if "routing" not in done:
-        return "routing"
+    first = "status" if intent == "STATUS" else "routing"
+    if first not in done:
+        return first
     if picked == "finish" or picked in done or intent not in NEEDED_FOR.get(picked, {intent}):
         return "finish"
     return picked
@@ -78,6 +85,12 @@ def progress(state: RequestState) -> str:
         line = f"appointment: {appointment['result']}"
         if appointment["result"] == "OFFERED":
             line += f" {len(appointment['slot_ids'])} times"
+        lines.append(line)
+    if status := state.get("status"):
+        line = f"status: {status['result']}"
+        if status["result"] == "FOUND":
+            visits, requests = len(status["visit_ids"]), len(status["request_ids"])
+            line += f" {visits} visit{'' if visits == 1 else 's'}, {requests} request{'' if requests == 1 else 's'}"
         lines.append(line)
     return "\n".join(lines)
 

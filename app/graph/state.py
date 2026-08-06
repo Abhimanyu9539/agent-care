@@ -35,6 +35,10 @@ class RequestState(TypedDict):
     # When OFFERED: "slot_ids" (up to 3, best first), "asked_from" and "asked_to" (the days the patient
     # asked for, as YYYY-MM-DD, or None), and "exact_match" (False when the times are on other days).
     appointment: NotRequired[dict]
+    # Set by the status step: {"result": "FOUND" | "NOTHING_MATCHED" | "FAILED", "reason", ...}.
+    # When FOUND or NOTHING_MATCHED: "visit_ids" and "request_ids" to show the patient: the ones the question
+    # is about, or every upcoming visit and open request it could pick from when NOTHING_MATCHED.
+    status: NotRequired[dict]
     # Set by a step that called the LLM: {"model", "prompt_version", "tokens_in", "tokens_out"}, or "error".
     llm_meta: NotRequired[dict]
     # Set by a step whose LLM called tools: [{"tool", "args", "ok", "ms", "result_ref"}].

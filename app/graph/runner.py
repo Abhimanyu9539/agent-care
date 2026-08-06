@@ -23,6 +23,7 @@ AGENTS = {
     "route_request": "routing",
     "check_documents": "documents",
     "offer_slots": "appointment",
+    "check_status": "status",
 }
 
 
@@ -84,7 +85,8 @@ def _run(db: Session, settings: Settings, run_id: int, steps_done: list[str]) ->
 
 
 def _save_outcome(db: Session, run: RowMapping, state: dict, settings: Settings) -> None:
-    """Emergency or not checked: hand to staff. Clinical question: decline. Ordinary request: save the plan's results."""
+    """Emergency or not checked: hand to staff. Clinical question: decline. Status question: save what the status
+    agent found. Any other request: save the plan's results."""
     safety = state["safety"]
     category = safety["category"]
     if category in ("EMERGENCY", "UNCHECKED"):
@@ -112,8 +114,25 @@ def _save_outcome(db: Session, run: RowMapping, state: dict, settings: Settings)
         _escalate(db, run, "SYSTEM_FAILURE", "NORMAL", reason, agent="coordinator", snapshot={"safety": "ADMIN"})
     else:
         workflow.set_intent(db, run["id"], state["coordinator"]["intent"])
-        _save_routing(db, run, state, settings)
+        if state["coordinator"]["intent"] == "STATUS":
+            _save_status(db, run, state["status"])
+        else:
+            _save_routing(db, run, state, settings)
     db.commit()
+
+
+def _save_status(db: Session, run: RowMapping, status: dict) -> None:
+    """Found or not: finish, with the visits and requests to show. Failed: a person answers the question."""
+    if status["result"] == "FAILED":
+        _escalate(db, run, "SYSTEM_FAILURE", "NORMAL", status["reason"], agent="status", snapshot={"safety": "ADMIN"})
+        return
+    snapshot = {
+        "safety": "ADMIN",
+        "status_visit_ids": status["visit_ids"],
+        "status_request_ids": status["request_ids"],
+        "nothing_matched": status["result"] == "NOTHING_MATCHED",
+    }
+    workflow.set_status(db, run, "COMPLETED", current_step="answered", agent="status", snapshot=snapshot)
 
 
 def _save_routing(db: Session, run: RowMapping, state: dict, settings: Settings) -> None:

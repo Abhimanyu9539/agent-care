@@ -10,5 +10,5 @@ class CoordinatorTurn(BaseModel):
 
     intent: Literal["BOOK", "RESCHEDULE", "CANCEL", "DOCUMENTS_ONLY", "STATUS"]
     # Only agents that exist can be named, or finish when the request needs nothing more.
-    next_agent: Literal["routing", "documents", "appointment", "finish"]
+    next_agent: Literal["routing", "documents", "appointment", "status", "finish"]
     reason: str = Field(description="One short sentence saying why, without any personal details.")

@@ -100,6 +100,17 @@ def _request(app: FastAPI, user_id: int, patient_id: int, status: str, snapshot:
         ).scalar_one()
 
 
+def _submit(client: TestClient, request_text: str) -> dict:
+    """Submit a request and return how the patient sees it once the workflow has run."""
+    run_id = client.post("/api/patient/requests", json={"request_text": request_text}).json()["id"]
+    return client.get(f"/api/patient/requests/{run_id}").json()
+
+
+def _rows(app: FastAPI, sql: str, run_id: int) -> list:
+    with app.state.engine.connect() as connection:
+        return connection.execute(text(sql), {"id": run_id}).all()
+
+
 def _runtime(app: FastAPI, db: Session) -> Runtime:
     return Runtime(context=WorkflowContext(settings=app.state.settings, db=db))
 
@@ -238,3 +249,50 @@ def test_when_the_status_llm_fails_it_says_so(app: FastAPI, fake_llm) -> None:
         update = check_status(_state(patient_id), _runtime(app, db))
     assert update["status"] == {"result": "FAILED", "reason": "The status agent could not run, so a person needs to answer this question."}
     assert update["llm_meta"]["error"] == "TimeoutError"
+
+
+# Through the workflow
+
+
+def test_a_status_question_ends_with_what_matched_without_routing(app: FastAPI, fake_llm) -> None:
+    client, _, patient_id = _patient(app)
+    visit = _visit(app, patient_id, _doctor(app), TODAY + timedelta(days=2))
+    fake_llm.intent, fake_llm.plan = "STATUS", ["status"]
+    fake_llm.matches = StatusMatches(visit_ids=[visit], request_ids=[], reason="Test.")
+
+    run = _submit(client, "I am Test Patient, is my visit on Monday confirmed?")
+
+    assert run["status"] == "COMPLETED"
+    steps = _rows(app, "SELECT agent, node FROM workflow_steps WHERE run_id = :id ORDER BY seq", run["id"])
+    assert steps == [("safety", "safety_intake"), ("coordinator", "coordinator"), ("status", "check_status"), ("coordinator", "coordinator")]
+    [(intent, step, snapshot)] = _rows(app, "SELECT intent, current_step, snapshot FROM workflow_runs WHERE id = :id", run["id"])
+    assert (intent, step) == ("STATUS", "answered")
+    assert (snapshot["status_visit_ids"], snapshot["status_request_ids"], snapshot["nothing_matched"]) == ([visit], [], False)
+    assert _rows(app, "SELECT id FROM escalations WHERE workflow_run_id = :id", run["id"]) == []
+    assert "Test Patient" not in fake_llm.candidates[0] and "Monday" not in fake_llm.candidates[0]
+    assert fake_llm.reported[-1] == "status: FOUND 1 visit, 0 requests"
+
+
+def test_a_status_question_that_matches_nothing_opens_no_case(app: FastAPI, fake_llm) -> None:
+    client, _, patient_id = _patient(app)
+    visit = _visit(app, patient_id, _doctor(app), TODAY + timedelta(days=2))
+    fake_llm.intent, fake_llm.plan = "STATUS", ["status"]  # the fake picks nothing by default
+
+    run = _submit(client, "Is my dentist visit confirmed?")
+
+    assert run["status"] == "COMPLETED"
+    [(snapshot,)] = _rows(app, "SELECT snapshot FROM workflow_runs WHERE id = :id", run["id"])
+    assert (snapshot["status_visit_ids"], snapshot["nothing_matched"]) == ([visit], True)
+    assert _rows(app, "SELECT id FROM escalations WHERE workflow_run_id = :id", run["id"]) == []
+
+
+def test_when_the_status_agent_fails_the_question_goes_to_staff(app: FastAPI, fake_llm) -> None:
+    client, _, patient_id = _patient(app)
+    _visit(app, patient_id, _doctor(app), TODAY + timedelta(days=2))
+    fake_llm.intent, fake_llm.plan, fake_llm.matches = "STATUS", ["status"], TimeoutError()
+
+    run = _submit(client, "Is my visit confirmed?")
+
+    assert run["status"] == "ESCALATED"
+    assert _rows(app, "SELECT type, priority FROM escalations WHERE workflow_run_id = :id", run["id"]) == [("SYSTEM_FAILURE", "NORMAL")]
+    assert _rows(app, "SELECT outcome FROM workflow_steps WHERE run_id = :id AND node = 'check_status'", run["id"]) == [("FAILED",)]

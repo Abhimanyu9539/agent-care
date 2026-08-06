@@ -218,7 +218,7 @@ def test_the_coordinator_hands_the_request_to_routing_and_finishes(app: FastAPI,
     assert first_turn[2] == {"coordinator": decided, "next_agent": "routing"}
     # The last turn asks the LLM too, after seeing what routing reported; code turns its repeat pick into finish.
     assert last_turn[2] == {"coordinator": decided, "next_agent": "finish"}
-    assert first_turn[3]["prompt_version"] == last_turn[3]["prompt_version"] == "coordinator-v5"
+    assert first_turn[3]["prompt_version"] == last_turn[3]["prompt_version"] == "coordinator-v6"
     assert fake_llm.reported == ["", "routing: ROUTED to Cardiology, NEW visit"]
     assert _rows(app, "SELECT intent FROM workflow_runs WHERE id = :id", run["id"]) == [("RESCHEDULE",)]
 
@@ -228,10 +228,10 @@ def test_the_coordinator_hands_the_request_to_routing_and_finishes(app: FastAPI,
     [
         ("BOOK", "appointment", {"routing"}, "appointment"),
         ("BOOK", "appointment", set(), "routing"),  # routing always comes first
-        ("STATUS", "finish", set(), "routing"),  # every request goes through routing
+        ("STATUS", "finish", set(), "status"),  # a status question goes to the status agent first
         ("BOOK", "routing", {"routing"}, "finish"),  # each agent once
         ("BOOK", "appointment", {"routing", "appointment"}, "finish"),  # each agent once
-        ("STATUS", "appointment", {"routing"}, "finish"),  # only a booking needs free times
+        ("STATUS", "appointment", {"status"}, "finish"),  # only a booking needs free times
         ("BOOK", "finish", {"routing"}, "finish"),
     ],
 )
@@ -251,6 +251,20 @@ def test_code_checks_each_turn(intent: str, picked: str, done: set[str], runs: s
     ],
 )
 def test_code_checks_when_the_documents_step_can_run(intent: str, picked: str, done: set[str], runs: str) -> None:
+    assert check_turn(intent, picked, done) == runs
+
+
+@pytest.mark.parametrize(
+    ("intent", "picked", "done", "runs"),
+    [
+        ("STATUS", "routing", set(), "status"),  # never routed
+        ("STATUS", "routing", {"status"}, "finish"),  # and needs nothing else
+        ("STATUS", "status", {"status"}, "finish"),  # once
+        ("BOOK", "status", {"routing"}, "finish"),  # only a status question uses it
+        ("DOCUMENTS_ONLY", "status", {"routing"}, "finish"),
+    ],
+)
+def test_code_checks_each_status_turn(intent: str, picked: str, done: set[str], runs: str) -> None:
     assert check_turn(intent, picked, done) == runs
 
 
@@ -285,6 +299,23 @@ def test_the_coordinator_sees_what_the_agents_reported_as_codes_only() -> None:
 )
 def test_the_coordinator_sees_each_outcome(reported: dict, summary: str) -> None:
     assert progress(reported) == summary
+
+
+@pytest.mark.parametrize(
+    ("status", "summary"),
+    [
+        ({"result": "FOUND", "visit_ids": [1, 2], "request_ids": [3], "reason": "Free text."}, "status: FOUND 2 visits, 1 request"),
+        ({"result": "FOUND", "visit_ids": [1], "request_ids": [], "reason": "Free text."}, "status: FOUND 1 visit, 0 requests"),
+        ({"result": "NOTHING_MATCHED", "visit_ids": [1], "request_ids": [], "reason": "Free text."}, "status: NOTHING_MATCHED"),
+        ({"result": "FAILED", "reason": "Free text."}, "status: FAILED"),
+    ],
+)
+def test_the_coordinator_sees_what_the_status_agent_found(status: dict, summary: str) -> None:
+    assert progress({"status": status}) == summary
+
+
+def test_the_coordinator_can_name_the_status_agent() -> None:
+    assert CoordinatorTurn(intent="STATUS", next_agent="status", reason="Asks about a visit.").next_agent == "status"
 
 
 def test_the_coordinator_can_only_name_agents_that_exist() -> None:
