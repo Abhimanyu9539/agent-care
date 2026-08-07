@@ -219,6 +219,11 @@ def test_the_status_llm_sees_visits_and_requests_as_codes_only() -> None:
     )
 
 
+def test_the_status_llm_is_told_which_days_next_week_is() -> None:
+    prompt = build_prompt(date(2026, 12, 13))  # a Sunday: next week starts tomorrow
+    assert '"Next week" is Monday 2026-12-14 to Friday 2026-12-18.' in prompt
+
+
 def test_the_status_llm_is_told_how_the_lists_are_ordered() -> None:
     assert "Visits are listed soonest first, and requests newest first." in build_prompt(date(2026, 12, 13))
 
@@ -245,7 +250,7 @@ def test_the_status_agent_reports_what_matched(app: FastAPI, fake_llm) -> None:
     with app.state.session_factory() as db:
         update = check_status(_state(patient_id), _runtime(app, db))
     assert update["status"] == {"result": "FOUND", "visit_ids": [visit], "request_ids": [], "reason": "Test."}
-    assert update["llm_meta"]["prompt_version"] == "status-v2"
+    assert update["llm_meta"]["prompt_version"] == "status-v3"
     assert fake_llm.candidates[0].startswith(f"visit {visit}: ")
 
 

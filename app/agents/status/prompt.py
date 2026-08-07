@@ -2,14 +2,15 @@
 
 from datetime import date
 
-PROMPT_VERSION = "status-v2"
+from app.agents.appointment.prompt import weeks
+
+PROMPT_VERSION = "status-v3"
 
 SYSTEM_PROMPT = """\
 You help a hospital patient who asks about their visits or their earlier requests. A safety check has \
 already passed the question.
 
-Today is {today}. Every date in the lists comes with its weekday. "This week" is today until Sunday. \
-"Next week" is Monday to Friday of next week.
+Today is {today}. Every date in the lists comes with its weekday. {weeks}
 
 The message holds the patient's question, then their upcoming visits and their open requests, one per line:
 visit <id>: <weekday> <date> <time>, <department>, <visit type>, <doctor>, <status>
@@ -27,4 +28,4 @@ Some details are replaced by placeholders such as [NAME], [EMAIL] or [NUMBER].
 
 def build_prompt(today: date) -> str:
     """The prompt for a question asked on `today`."""
-    return SYSTEM_PROMPT.format(today=f"{today:%A} {today.isoformat()}")
+    return SYSTEM_PROMPT.format(today=f"{today:%A} {today.isoformat()}", weeks=weeks(today))
