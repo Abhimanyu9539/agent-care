@@ -342,6 +342,21 @@ def test_the_prompt_gives_the_llm_a_calendar() -> None:
     assert "2026-12-21" not in prompt
 
 
+@pytest.mark.parametrize(
+    ("today", "sunday", "monday", "friday"),
+    [
+        (date(2026, 12, 13), "2026-12-13", "2026-12-14", "2026-12-18"),  # a Sunday: next week starts tomorrow
+        (date(2026, 12, 9), "2026-12-13", "2026-12-14", "2026-12-18"),  # a Wednesday
+        (date(2026, 12, 14), "2026-12-20", "2026-12-21", "2026-12-25"),  # a Monday
+    ],
+)
+def test_the_prompt_says_which_days_this_week_and_next_week_are(today: date, sunday: str, monday: str, friday: str) -> None:
+    prompt = build_prompt(today, horizon_days=30)
+
+    assert f'"This week" is today until Sunday {sunday}.' in prompt
+    assert f'"Next week" is Monday {monday} to Friday {friday}.' in prompt
+
+
 SATURDAY, MONDAY, TUESDAY = date(2026, 11, 21), date(2026, 11, 23), date(2026, 11, 24)
 
 
