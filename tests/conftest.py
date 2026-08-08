@@ -70,6 +70,11 @@ def app() -> Iterator[FastAPI]:
                 f"WHERE held_by_run_id IN ({test_runs})"
             )
         )
+        # What the checkpointer saved for test runs (thread ids "<run id>:<attempt>").
+        for table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
+            connection.execute(
+                text(f"DELETE FROM {table} WHERE split_part(thread_id, ':', 1) IN (SELECT id::text FROM ({test_runs}) t)")
+            )
         connection.execute(text(f"DELETE FROM workflow_steps WHERE run_id IN ({test_runs})"))
         connection.execute(text(f"DELETE FROM workflow_runs WHERE created_by IN ({TEST_USERS})"))
         connection.execute(text(f"DELETE FROM patient_profiles WHERE user_id IN ({TEST_USERS})"))

@@ -66,7 +66,13 @@ The schema lives in `app/db/tables/` as plain SQL, one file per table. The numbe
 
    It runs in one transaction, so it either creates everything or nothing. Run it once on an empty database.
 
-3. Optional: load the sample data from `app/db/seed/` (same layout, one file per table). Run this after step 2, once:
+3. Create the tables where LangGraph saves a request's state while it waits for the patient. Run this once, after step 2:
+
+   ```
+   python -m app.graph.checkpointer
+   ```
+
+4. Optional: load the sample data from `app/db/seed/` (same layout, one file per table). Run this after step 2, once:
 
    ```
    Get-Content app/db/seed/*.sql | docker exec -i agent-care-db-1 psql -U agentcare -d agentcare -v ON_ERROR_STOP=1 --single-transaction
