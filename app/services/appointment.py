@@ -6,7 +6,7 @@ from datetime import date, time
 from sqlalchemy import RowMapping, text
 from sqlalchemy.orm import Session
 
-from app.services import audit, workflow
+from app.services import audit
 
 # A slot is free when it is AVAILABLE, or HELD for a request whose hold has run out.
 # Nothing clears run-out holds; every query treats them as free instead, so no background job is needed.
@@ -140,8 +140,24 @@ def list_offered_slots(db: Session, run_id: int, slot_ids: list[int], time_zone:
     return [by_id[slot_id] for slot_id in slot_ids if slot_id in by_id]
 
 
+def can_book(db: Session, run_id: int, slot_id: int) -> bool:
+    """Whether request `run_id` can still book this slot: the claim in _book's conditions, checked without claiming.
+
+    It has not started, it is still held for the request or free again, and it leaves 15 minutes between it
+    and every confirmed visit the request's patient has. Reads only.
+    """
+    patient_id = db.execute(text("SELECT patient_id FROM workflow_runs WHERE id = :id"), {"id": run_id}).scalar_one()
+    return db.execute(
+        text(
+            "SELECT EXISTS (SELECT 1 FROM appointment_slots s "
+            f"WHERE s.id = :slot_id AND s.start_time > now() AND {OPEN_TO_RUN} AND {NO_CLASH})"
+        ),
+        {"slot_id": slot_id, "run_id": run_id, "patient_id": patient_id},
+    ).scalar_one()
+
+
 def book_offered_slot(db: Session, run_id: int, slot_id: int) -> int | None:
-    """Book a time offered to a request, for its patient, and finish the request. Commits.
+    """Book a time offered to a request, for its patient. Commits. The workflow, not this, finishes the request.
 
     Returns the appointment id, or None when the time can't be had any more: taken by someone else,
     already started, or clashing with a visit the patient has booked since. A request gets one booking:
@@ -163,7 +179,7 @@ def book_offered_slot(db: Session, run_id: int, slot_id: int) -> int | None:
 
 
 def _book(db: Session, run: RowMapping, slot_id: int, key: str) -> int | None:
-    """Claim the slot, save the appointment, release the request's other times and finish it. Does not commit."""
+    """Claim the slot, save the appointment and release the request's other times. Does not commit."""
     # One statement claims the slot, so two people can never both get it.
     doctor_id = db.execute(
         text(
@@ -223,10 +239,6 @@ def _book(db: Session, run: RowMapping, slot_id: int, key: str) -> int | None:
             entity_id=released_id,
             workflow_run_id=run["id"],
         )
-    workflow.set_status(
-        db, run, "COMPLETED", current_step="booked", agent=None,
-        snapshot=run["snapshot"] | {"appointment_id": appointment_id},
-    )
     return appointment_id
 
 

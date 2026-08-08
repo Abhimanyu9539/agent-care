@@ -34,6 +34,8 @@ class RequestState(TypedDict):
     # Set by the appointment step: {"result": "OFFERED" | "NO_SLOTS" | "FAILED", "reason", ...}.
     # When OFFERED: "slot_ids" (up to 3, best first), "asked_from" and "asked_to" (the days the patient
     # asked for, as YYYY-MM-DD, or None), and "exact_match" (False when the times are on other days).
+    # The booking step then makes it "BOOKED", adding "appointment_id" and "visit_date" (YYYY-MM-DD, hospital
+    # time), or adds "taken_slot_id" when the time picked was taken since, and the result stays OFFERED.
     appointment: NotRequired[dict]
     # Set by the status step: {"result": "FOUND" | "NOTHING_MATCHED" | "FAILED", "reason", ...}.
     # When FOUND or NOTHING_MATCHED: "visit_ids" and "request_ids" to show the patient: the ones the question

@@ -23,7 +23,7 @@ from app.agents.appointment.prompt import build_prompt
 from app.agents.appointment.schema import SlotOffer
 from app.graph.state import WorkflowContext
 from app.services import workflow
-from app.services.appointment import hold_slots, search_free_slots
+from app.services.appointment import can_book, hold_slots, search_free_slots
 from app.tools.appointment import check_dates, make_appointment_tools, spread_over_days
 from tests.fakes import ScriptedModel, calls
 
@@ -220,6 +220,24 @@ def test_only_free_slots_are_held(db: Session) -> None:
         {"ids": [booked, taken]},
     ).all()
     assert sorted(tuple(row) for row in rows) == sorted([(booked, "BOOKED", None), (taken, "HELD", other_run["id"])])
+
+
+def test_a_request_can_book_only_a_time_it_could_still_claim(db: Session) -> None:
+    department = _department(db, "test-a")
+    doctor = _doctor(db, department, "Dr. Test")
+    run, other_run = _run(db), _run(db)
+    free = _slot(db, doctor, DAY, "09:00")
+    held_for_it = _slot(db, doctor, DAY, "10:00")
+    _hold(db, held_for_it, run["id"], minutes_left=10)
+    its_hold_ran_out = _slot(db, doctor, DAY, "11:00")  # the patient took longer than the hold
+    _hold(db, its_hold_ran_out, run["id"], minutes_left=-1)
+    taken = _slot(db, doctor, DAY, "12:00")  # offered to someone else since
+    _hold(db, taken, other_run["id"], minutes_left=10)
+    booked = _slot(db, doctor, DAY, "13:00", status="BOOKED")
+    started = _slot(db, doctor, date.today() - timedelta(days=1), "09:00")
+
+    assert [can_book(db, run["id"], slot) for slot in (free, held_for_it, its_hold_ran_out)] == [True] * 3
+    assert [can_book(db, run["id"], slot) for slot in (taken, booked, started)] == [False] * 3
 
 
 def test_keeps_to_the_dates_and_the_times(db: Session) -> None:

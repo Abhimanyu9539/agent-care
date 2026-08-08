@@ -9,11 +9,12 @@ from sqlalchemy.orm import Session
 
 from app.auth.deps import require_role
 from app.db.session import get_db
-from app.graph.runner import run_request
-from app.services.appointment import book_offered_slot, get_booking, list_offered_slots, list_patient_appointments
+from app.graph.runner import resume_request, run_request
+from app.services.appointment import can_book, get_booking, list_offered_slots, list_patient_appointments
 from app.services.document import FileTooLarge, UnsupportedFileType, check_file, list_request_documents, save_upload
 from app.services.patient import create_request, get_request
 from app.services.status import list_requests_by_ids, list_visits_by_ids
+from app.services.workflow import resume_waiting
 
 patient_user = require_role("PATIENT")
 
@@ -104,11 +105,12 @@ def appointments(request: Request, user: User, db: Db) -> dict:
 
 
 @router.post("/requests/{run_id}/reply")
-def reply(run_id: int, user: User, db: Db, body: SlotChoice) -> dict:
-    """Book the time the patient picked from those offered, and finish the request. Returns the appointment id.
+def reply(run_id: int, request: Request, user: User, db: Db, body: SlotChoice, background: BackgroundTasks) -> dict:
+    """Hand the time the patient picked to the paused workflow, whose appointment agent books it in the background.
 
-    404 for someone else's request, 409 when the request isn't waiting for a time or the time was just
-    taken, 400 when the time wasn't one of those offered.
+    Returns at once, with the request RUNNING; the page shows the booking once it is saved.
+    404 for someone else's request, 409 when the request isn't waiting for a time or the time can't be
+    booked any more, 400 when the time wasn't one of those offered.
     """
     run = get_request(db, run_id, user["id"])
     if run is None:
@@ -117,10 +119,15 @@ def reply(run_id: int, user: User, db: Db, body: SlotChoice) -> dict:
         raise HTTPException(status_code=409, detail="This request isn't waiting for a time any more.")
     if body.slot_id not in (run["offered_slot_ids"] or []):
         raise HTTPException(status_code=400, detail="Please pick one of the times offered.")
-    appointment_id = book_offered_slot(db, run_id, body.slot_id)
-    if appointment_id is None:
+    # Checked here, so the patient hears at once; the booking itself claims the time.
+    if not can_book(db, run_id, body.slot_id):
         raise HTTPException(status_code=409, detail="That time was just taken. Please pick another.")
-    return {"appointment_id": appointment_id}
+    if not resume_waiting(db, run_id, user["id"]):  # a second click got here first
+        raise HTTPException(status_code=409, detail="This request isn't waiting for a time any more.")
+    db.commit()
+    settings = request.app.state.settings
+    background.add_task(resume_request, request.app.state.session_factory, settings, run_id, body.slot_id)
+    return {}
 
 
 @router.post("/requests/{run_id}/documents", status_code=201)

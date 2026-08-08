@@ -25,9 +25,12 @@ from app.agents.coordinator.agent import check_turn, coordinate, progress
 from app.agents.coordinator.schema import CoordinatorTurn
 from app.agents.routing.schema import RoutingVerdict
 from app.agents.safety.agent import safety_intake
+from app.api import patient as patient_api
+from app.graph.checkpointer import open_checkpointer
 from app.graph.state import WorkflowContext
 from app.services import department as department_service
 from app.services.appointment import book_offered_slot
+from app.services.workflow import resume_waiting
 from app.tools.routing import make_routing_tools
 
 
@@ -301,6 +304,14 @@ def test_the_coordinator_sees_each_outcome(reported: dict, summary: str) -> None
     assert progress(reported) == summary
 
 
+def test_the_coordinator_hears_that_the_time_was_booked() -> None:
+    reported = {
+        "routing": {"result": "ROUTED", "department_name": "Cardiology", "visit_type": "NEW"},
+        "appointment": {"result": "BOOKED", "slot_ids": [11], "appointment_id": 7, "visit_date": "2026-12-20", "reason": "Free text."},
+    }
+    assert progress(reported) == "routing: ROUTED to Cardiology, NEW visit\nappointment: BOOKED"
+
+
 @pytest.mark.parametrize(
     ("status", "summary"),
     [
@@ -552,6 +563,12 @@ def _held(app: FastAPI, run_id: int) -> list[int]:
     return [slot_id for (slot_id,) in rows]
 
 
+def _saved(app: FastAPI, run_id: int, attempt: int = 1) -> bool:
+    """Whether the checkpointer holds state for this attempt at the request."""
+    with open_checkpointer(app.state.settings.database_url) as checkpointer:
+        return checkpointer.get_tuple({"configurable": {"thread_id": f"{run_id}:{attempt}"}}) is not None
+
+
 def test_a_booking_request_holds_three_times_for_the_patient(app: FastAPI, fake_llm, bookable_department) -> None:
     code, slot_ids, _ = bookable_department
     _book_in(fake_llm, code)
@@ -572,12 +589,16 @@ def test_a_booking_request_holds_three_times_for_the_patient(app: FastAPI, fake_
         "asked_to": None,
         "exact_match": True,
     }
-    steps = _rows(app, "SELECT agent, node, outcome, tool_calls FROM workflow_steps WHERE run_id = :id ORDER BY seq", run["id"])
+    steps = _rows(
+        app, "SELECT agent, node, outcome, tool_calls, output FROM workflow_steps WHERE run_id = :id ORDER BY seq", run["id"]
+    )
     assert [step[1] for step in steps] == [
-        "safety_intake", "coordinator", "route_request", "coordinator", "offer_slots", "coordinator"
+        "safety_intake", "coordinator", "route_request", "coordinator", "offer_slots", "book_slot"
     ]
-    agent, _, outcome, tool_calls = steps[4]
+    agent, _, outcome, tool_calls, _ = steps[4]
     assert (agent, outcome, [call["tool"] for call in tool_calls]) == ("appointment", "OK", ["search_slots"])
+    # Then the request pauses, waiting for the patient to pick one.
+    assert tuple(steps[5]) == ("appointment", "book_slot", "INTERRUPTED", [], {"offered_slot_ids": slot_ids})
 
 
 def test_the_patient_sees_the_times_held_for_them(app: FastAPI, fake_llm, bookable_department) -> None:
@@ -668,21 +689,25 @@ def test_when_the_appointment_llm_fails_the_request_goes_to_staff(app: FastAPI, 
     assert outcome == "FAILED"
 
 
-def test_when_the_coordinator_llm_fails_after_times_were_found_none_are_held(
+def test_when_the_coordinator_llm_fails_after_the_booking_the_request_goes_to_staff_and_keeps_it(
     app: FastAPI, fake_llm, bookable_department
 ) -> None:
-    code, _, _ = bookable_department
+    code, (nine, _, _), _ = bookable_department
     _book_in(fake_llm, code)
     fake_llm.plan = ["routing", "appointment", TimeoutError()]
+    patient = _sign_up(app)
+    run_id = _submit(patient, "I want a visit next week")["id"]
 
-    run = _submit(_sign_up(app), "I want a visit next week")
+    assert _reply(patient, run_id, nine).status_code == 200
 
+    run = patient.get(f"/api/patient/requests/{run_id}").json()
     assert run["status"] == "ESCALATED"
-    cases = _rows(app, "SELECT type, priority FROM escalations WHERE workflow_run_id = :id", run["id"])
+    assert run["appointment"]["starts_at"].endswith("T09:00:00")  # the booking stays, and shows
+    cases = _rows(app, "SELECT type, priority FROM escalations WHERE workflow_run_id = :id", run_id)
     assert cases == [("SYSTEM_FAILURE", "NORMAL")]
-    assert _held(app, run["id"]) == []
-    steps = _rows(app, "SELECT node, outcome FROM workflow_steps WHERE run_id = :id ORDER BY seq", run["id"])
-    assert steps[-2:] == [("offer_slots", "OK"), ("coordinator", "FAILED")]
+    assert _slots(app, [nine]) == [(nine, "BOOKED", None)]
+    steps = _rows(app, "SELECT node, outcome FROM workflow_steps WHERE run_id = :id ORDER BY seq", run_id)
+    assert steps[-3:] == [("book_slot", "INTERRUPTED"), ("book_slot", "OK"), ("coordinator", "FAILED")]
 
 
 def test_no_times_are_looked_for_when_routing_is_unsure(app: FastAPI, fake_llm, bookable_department) -> None:
@@ -726,7 +751,7 @@ def test_the_patient_books_one_of_the_times(app: FastAPI, fake_llm, bookable_dep
     response = _reply(patient, run_id, ten)
 
     assert response.status_code == 200
-    appointment_id = response.json()["appointment_id"]
+    [(appointment_id,)] = _rows(app, "SELECT id FROM appointments WHERE workflow_run_id = :id", run_id)
     [appointment] = _rows(
         app,
         "SELECT a.id, a.status, a.slot_id, d.full_name, dep.code, a.visit_type, a.reason, a.idempotency_key "
@@ -751,13 +776,16 @@ def test_the_patient_books_one_of_the_times(app: FastAPI, fake_llm, bookable_dep
         run_id,
     )
     assert events == [("appointment.book", appointment_id, None), ("slot.release", nine, None), ("slot.release", eleven, None)]
-    [(change, agent)] = _rows(
+    # The patient's pick hands the request back to the workflow; the appointment agent finishes it.
+    changes = _rows(
         app,
         "SELECT metadata, actor_agent FROM audit_events WHERE workflow_run_id = :id "
-        "AND action = 'workflow.status_change' ORDER BY id DESC LIMIT 1",
+        "AND action = 'workflow.status_change' ORDER BY id",
         run_id,
     )
-    assert (change, agent) == ({"from": "WAITING_PATIENT_INPUT", "to": "COMPLETED"}, None)
+    assert [tuple(change) for change in changes[-2:]] == [
+        ({"from": "WAITING_PATIENT_INPUT", "to": "RUNNING"}, None), ({"from": "RUNNING", "to": "COMPLETED"}, "appointment")
+    ]
 
     # The page shows the booking, read back from the database, and no times to pick any more.
     shown = patient.get(f"/api/patient/requests/{run_id}").json()
@@ -877,6 +905,119 @@ def test_two_patients_booking_the_same_time_at_once_only_one_gets_it(
     winners = [run_id for run_id, result in zip(run_ids, results) if result is not None]
     assert len(winners) == 1 and None in results
     assert _rows(app, "SELECT workflow_run_id FROM appointments WHERE slot_id = :id", nine) == [(winners[0],)]
+
+
+# Pausing for the pick, and resuming
+
+
+def test_the_booking_goes_back_to_the_coordinator_and_on_to_documents(
+    app: FastAPI, fake_llm, bookable_department
+) -> None:
+    code, (nine, _, _), _ = bookable_department
+    _book_in(fake_llm, code)
+    fake_llm.plan = ["routing", "appointment", "documents"]
+    patient = _sign_up(app)
+    run_id = _submit(patient, "I want a visit next week")["id"]
+    assert _saved(app, run_id)  # paused, waiting for the pick
+
+    _reply(patient, run_id, nine)
+
+    run = patient.get(f"/api/patient/requests/{run_id}").json()
+    assert (run["status"], run["missing_documents"]) == ("COMPLETED", [])
+    steps = _rows(app, "SELECT seq, agent, node, outcome FROM workflow_steps WHERE run_id = :id ORDER BY seq", run_id)
+    assert [tuple(step[1:]) for step in steps] == [
+        ("safety", "safety_intake", "OK"), ("coordinator", "coordinator", "OK"), ("routing", "route_request", "OK"),
+        ("coordinator", "coordinator", "OK"), ("appointment", "offer_slots", "OK"),
+        ("appointment", "book_slot", "INTERRUPTED"), ("appointment", "book_slot", "OK"),
+        ("coordinator", "coordinator", "OK"), ("documents", "check_documents", "OK"), ("coordinator", "coordinator", "OK"),
+    ]
+    assert [step[0] for step in steps] == list(range(1, 11))
+    assert "appointment: BOOKED" in fake_llm.reported[-2]
+    assert not _saved(app, run_id)  # finished: the saved state is gone
+
+
+def test_a_second_pick_while_the_first_is_being_booked_is_turned_away(
+    app: FastAPI, fake_llm, bookable_department, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, (nine, ten, _), _ = bookable_department
+    _book_in(fake_llm, code)
+    patient = _sign_up(app)
+    run_id = _submit(patient, "I want a visit next week")["id"]
+    monkeypatch.setattr(patient_api, "resume_request", lambda *args: None)  # the booking hasn't run yet
+
+    assert _reply(patient, run_id, nine).status_code == 200
+    second = _reply(patient, run_id, ten)
+
+    assert (second.status_code, second.json()["detail"]) == (409, "This request isn't waiting for a time any more.")
+    [(status, current_step)] = _rows(app, "SELECT status, current_step FROM workflow_runs WHERE id = :id", run_id)
+    assert (status, current_step) == ("RUNNING", "book_slot")
+    [(change, agent)] = _rows(
+        app,
+        "SELECT metadata, actor_agent FROM audit_events WHERE workflow_run_id = :id "
+        "AND action = 'workflow.status_change' ORDER BY id DESC LIMIT 1",
+        run_id,
+    )
+    assert (change, agent) == ({"from": "WAITING_PATIENT_INPUT", "to": "RUNNING"}, None)  # the patient acted
+    with app.state.session_factory() as db:
+        assert resume_waiting(db, run_id, user_id=0) is False  # not waiting: nothing changes
+
+
+def test_a_time_taken_after_the_check_sends_the_request_back_to_waiting(
+    app: FastAPI, fake_llm, bookable_department, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, (nine, ten, eleven), _ = bookable_department
+    _book_in(fake_llm, code)
+    patient = _sign_up(app)
+    run_id = _submit(patient, "I want a visit next week")["id"]
+    fake_llm.intent, fake_llm.plan = "STATUS", ["routing"]
+    someone_else = _submit(_sign_up(app), "Where is my letter?")["id"]  # holds nothing itself
+    with app.state.engine.begin() as connection:  # 10:00 goes to someone else just after the check
+        connection.execute(
+            text("UPDATE appointment_slots SET held_by_run_id = :run_id, held_until = now() + interval '15 minutes' WHERE id = :id"),
+            {"id": ten, "run_id": someone_else},
+        )
+    monkeypatch.setattr(patient_api, "can_book", lambda *args: True)  # as if the check ran just before that
+    fake_llm.intent, fake_llm.plan = "BOOK", ["routing", "appointment"]
+
+    assert _reply(patient, run_id, ten).status_code == 200
+
+    run = patient.get(f"/api/patient/requests/{run_id}").json()
+    assert (run["status"], run["appointment"]) == ("WAITING_PATIENT_INPUT", None)
+    assert [slot["id"] for slot in run["offered_slots"]] == [nine, eleven]
+    nodes = _rows(app, "SELECT node, outcome FROM workflow_steps WHERE run_id = :id ORDER BY seq", run_id)
+    assert nodes[-3:] == [("book_slot", "INTERRUPTED"), ("book_slot", "OK"), ("book_slot", "INTERRUPTED")]
+
+    assert _reply(patient, run_id, nine).status_code == 200  # another pick books
+    assert patient.get(f"/api/patient/requests/{run_id}").json()["status"] == "COMPLETED"
+
+
+def test_a_waiting_request_with_no_saved_pause_fails_when_picked(app: FastAPI, fake_llm, bookable_department) -> None:
+    code, (nine, _, _), _ = bookable_department
+    _book_in(fake_llm, code)
+    patient = _sign_up(app)
+    run_id = _submit(patient, "I want a visit next week")["id"]
+    with open_checkpointer(app.state.settings.database_url) as checkpointer:  # as if it waited from before step 2
+        checkpointer.delete_thread(f"{run_id}:1")
+
+    assert _reply(patient, run_id, nine).status_code == 200
+
+    [(status, error)] = _rows(app, "SELECT status, error FROM workflow_runs WHERE id = :id", run_id)
+    assert (status, error) == ("FAILED", {"code": "NothingToResume", "message": "Stopped unexpectedly after the start."})
+    assert _rows(app, "SELECT id FROM appointments WHERE workflow_run_id = :id", run_id) == []
+
+
+def test_the_resumed_run_is_traced_as_the_same_request_and_attempt(app: FastAPI, fake_llm, bookable_department) -> None:
+    code, (nine, _, _), _ = bookable_department
+    _book_in(fake_llm, code)
+    patient = _sign_up(app)
+    run_id = _submit(patient, "I want a visit next week")["id"]
+
+    with collect_runs() as traces:
+        _reply(patient, run_id, nine)
+
+    [trace] = traces.traced_runs
+    assert trace.name == "workflow"
+    assert (trace.extra["metadata"]["run_id"], trace.extra["metadata"]["attempt"]) == (run_id, 1)
 
 
 # Failures and retry

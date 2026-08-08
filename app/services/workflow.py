@@ -161,6 +161,34 @@ def set_status(
     )
 
 
+def resume_waiting(db: Session, run_id: int, user_id: int) -> bool:
+    """Move a run waiting for the patient back to RUNNING, once they have picked a time, with its audit event.
+    Does not commit.
+
+    `user_id` is the patient who picked; no agent made the change. Returns False, and changes nothing, when
+    the run isn't waiting any more, such as on a second click.
+    """
+    resumed = db.execute(
+        text(
+            "UPDATE workflow_runs SET status = 'RUNNING', current_step = 'book_slot', updated_at = now() "
+            "WHERE id = :id AND status = 'WAITING_PATIENT_INPUT' RETURNING id"
+        ),
+        {"id": run_id},
+    ).scalar_one_or_none()
+    if resumed is None:
+        return False
+    audit.record(
+        db,
+        actor_user_id=user_id,
+        action="workflow.status_change",
+        entity_type="workflow_run",
+        entity_id=run_id,
+        workflow_run_id=run_id,
+        metadata={"from": "WAITING_PATIENT_INPUT", "to": "RUNNING"},
+    )
+    return True
+
+
 def mark_failed(db: Session, run: RowMapping, error: dict) -> None:
     """Mark the run FAILED with what went wrong ({"code", "message"}, never patient text). Does not commit."""
     db.execute(

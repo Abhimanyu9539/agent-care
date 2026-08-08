@@ -1,8 +1,10 @@
-"""The appointment agent: finds free times for a routed request and picks up to 3 to offer the patient.
+"""The appointment agent: finds free times for a routed request, offers up to 3 to the patient, and books
+the one they pick.
 
-The LLM reads the patient's words ("tomorrow after 3 pm"), searches with the search_slots tool, then
-answers with a SlotOffer. Code then checks that answer: only times the tool really found are kept,
+offer_slots: the LLM reads the patient's words ("tomorrow after 3 pm"), searches with the search_slots tool,
+then answers with a SlotOffer. Code then checks that answer: only times the tool really found are kept,
 and code, not the LLM, decides whether they fall on the days the patient asked for.
+book_slot: the request pauses until the patient picks one of the times, then code books it. No LLM.
 """
 
 import logging
@@ -11,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 from langchain_core.tools import BaseTool
 from langgraph.runtime import Runtime
+from langgraph.types import interrupt
 
 from app.agents.appointment.prompt import PROMPT_VERSION, build_prompt
 from app.agents.appointment.schema import SlotOffer
@@ -19,6 +22,7 @@ from app.graph.state import RequestState, WorkflowContext
 from app.llm.client import make_model
 from app.llm.mask import mask
 from app.llm.tools import call_with_tools
+from app.services.appointment import book_offered_slot, get_booking
 from app.tools.appointment import make_appointment_tools
 
 log = logging.getLogger(__name__)
@@ -64,6 +68,24 @@ def check_offer(offer: SlotOffer, found: dict[int, dict]) -> dict:
         "exact_match": exact_match,
         "reason": offer.reason,
     }
+
+
+def book_slot(state: RequestState, runtime: Runtime[WorkflowContext]) -> dict:
+    """Wait for the patient to pick one of the times offered, then book it.
+
+    The request pauses at interrupt(), with its state saved, until the patient's pick resumes it with the
+    slot id. Resuming runs this node again from the start, so nothing comes before interrupt().
+    Booked: the result is BOOKED, with appointment_id and visit_date (YYYY-MM-DD, hospital time).
+    Taken since the patient saw it: the result stays OFFERED, with taken_slot_id, and the request waits again.
+    """
+    slot_id = interrupt({"offered_slot_ids": state["appointment"]["slot_ids"]})
+    db, settings = runtime.context.db, runtime.context.settings
+    appointment_id = book_offered_slot(db, state["run_id"], slot_id)
+    if appointment_id is None:
+        return {"appointment": state["appointment"] | {"taken_slot_id": slot_id}}
+    visit_date = get_booking(db, state["run_id"], settings.hospital_tz)["starts_at"].date()
+    booked = {"result": "BOOKED", "appointment_id": appointment_id, "visit_date": visit_date.isoformat()}
+    return {"appointment": state["appointment"] | booked}
 
 
 def ask_llm(masked_text: str, tools: list[BaseTool], settings: Settings, today: date) -> tuple[SlotOffer, list[dict], dict]:
