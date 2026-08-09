@@ -221,7 +221,7 @@ def test_the_coordinator_hands_the_request_to_routing_and_finishes(app: FastAPI,
     assert first_turn[2] == {"coordinator": decided, "next_agent": "routing"}
     # The last turn asks the LLM too, after seeing what routing reported; code turns its repeat pick into finish.
     assert last_turn[2] == {"coordinator": decided, "next_agent": "finish"}
-    assert first_turn[3]["prompt_version"] == last_turn[3]["prompt_version"] == "coordinator-v6"
+    assert first_turn[3]["prompt_version"] == last_turn[3]["prompt_version"] == "coordinator-v7"
     assert fake_llm.reported == ["", "routing: ROUTED to Cardiology, NEW visit"]
     assert _rows(app, "SELECT intent FROM workflow_runs WHERE id = :id", run["id"]) == [("RESCHEDULE",)]
 

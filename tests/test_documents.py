@@ -200,3 +200,25 @@ def test_the_documents_step_checks_the_routed_department_and_visit_type(app: Fas
     update = check_documents(state, Runtime(context=WorkflowContext(settings=app.state.settings, db=db)))
 
     assert update == {"documents": {"missing": [{"document_type": "REFERRAL", "max_age_days": None}]}}
+
+
+@pytest.mark.parametrize(
+    ("visit_in_days", "missing"), [(10, []), (200, [{"document_type": "LIPID_PROFILE", "max_age_days": 180}])]
+)
+def test_after_a_booking_age_limits_count_from_the_visit_date(
+    app: FastAPI, db: Session, visit_in_days: int, missing: list
+) -> None:
+    department = _department(db)
+    patient, user = _patient(db)
+    _requires(db, department, "LIPID_PROFILE", max_age_days=180)
+    _document(db, patient, user, "LIPID_PROFILE")  # dated TODAY
+    state = {
+        "run_id": 1,
+        "patient_id": patient,
+        "routing": {"result": "ROUTED", "department_id": department, "visit_type": "NEW"},
+        "appointment": {"result": "BOOKED", "visit_date": (TODAY + timedelta(days=visit_in_days)).isoformat()},
+    }
+
+    update = check_documents(state, Runtime(context=WorkflowContext(settings=app.state.settings, db=db)))
+
+    assert update["documents"]["missing"] == missing
