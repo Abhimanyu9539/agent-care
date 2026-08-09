@@ -5,6 +5,9 @@ import { api } from "../api.js";
 import StaffLayout from "../StaffLayout.jsx";
 import { RunStatus } from "../ui.jsx";
 
+// How a step shows on the timeline: done (a tick), waiting for the patient (a dot), or anything else failed (a cross).
+const STEP_CLASS = { OK: "done", INTERRUPTED: "active" };
+
 // Which model and prompt a step used and how many tokens, or why the LLM call failed. Never the text.
 function LlmLine({ meta }) {
   if (meta.error) {
@@ -99,9 +102,10 @@ export default function StaffRun() {
             {data.steps.length === 0 && <p className="muted">No steps yet.</p>}
             <ol className="steps">
               {data.steps.map((step) => (
-                <li key={step.seq} className={step.outcome === "OK" ? "done" : "failed"}>
+                <li key={step.seq} className={STEP_CLASS[step.outcome] ?? "failed"}>
                   <span className="marker">
-                    {step.outcome === "OK" ? <Check aria-hidden="true" /> : <X aria-hidden="true" />}
+                    {step.outcome === "OK" && <Check aria-hidden="true" />}
+                    {!STEP_CLASS[step.outcome] && <X aria-hidden="true" />}
                   </span>
                   <div>
                     <h2>
