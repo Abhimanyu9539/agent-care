@@ -191,6 +191,7 @@ function PatientRequest({ id }) {
   const [chosen, setChosen] = useState(null); // the slot id the patient picked
   const [booking, setBooking] = useState(false);
   const [bookError, setBookError] = useState("");
+  const [sentSlot, setSentSlot] = useState(null); // the slot id handed over for booking by the last pick
   const [uploading, setUploading] = useState(false);
   const [uploadNotice, setUploadNotice] = useState("");
   const [uploadError, setUploadError] = useState("");
@@ -199,12 +200,15 @@ function PatientRequest({ id }) {
     api(`/api/patient/requests/${id}`).then(setRun, (e) => setError(e.message));
   }
 
-  // Book the time picked. Then load the request again: it shows the booking, or the times still open.
+  // Hand the time picked over for booking. Then load the request again: it is booked in the background,
+  // and the page checks again until it shows the booking, or the times still open if it was taken meanwhile.
   function confirm(event, slot) {
     event.preventDefault();
     setBooking(true);
     setBookError("");
+    setSentSlot(null);
     api(`/api/patient/requests/${id}/reply`, { method: "POST", body: { slot_id: slot.id } })
+      .then(() => setSentSlot(slot.id))
       .catch((e) => setBookError(e.message))
       .finally(() => {
         setBooking(false);
@@ -265,6 +269,9 @@ function PatientRequest({ id }) {
   // The time picked, or the first (best) one until the patient picks.
   const picked = run.offered_slots.find((slot) => slot.id === chosen) ?? run.offered_slots[0];
   const saved = run.appointment;
+  // The time handed over was taken before it could be booked: the request waits again, without it.
+  const sentTaken =
+    run.status === "WAITING_PATIENT_INPUT" && sentSlot !== null && !run.offered_slots.some((slot) => slot.id === sentSlot);
 
   return (
     <PatientLayout title="Your request" subtitle={`WR-${run.id}`}>
@@ -336,9 +343,9 @@ function PatientRequest({ id }) {
                     </label>
                   ))}
                 </div>
-                {bookError && (
+                {(bookError || sentTaken) && (
                   <p className="error" role="alert">
-                    {bookError}
+                    {bookError || "That time was just taken. Please pick another."}
                   </p>
                 )}
                 <button className="btn btn-primary" disabled={booking}>
